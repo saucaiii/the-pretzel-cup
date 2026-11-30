@@ -1646,6 +1646,157 @@ async function handleRevenueGet(req, res, sess) {
   }
 }
 
+// GET /api/schedule?resource=stop-detail&stop_id=<uuid>
+// Lifetime performance for one stop, bucketed into W / M / Q / YTD / Annual /
+// Lifetime period summaries, plus a 12-month monthly series and the most
+// recent 10 submissions. Operator-only, matches handleRevenueGet's auth.
+async function handleStopDetailGet(req, res, sess) {
+  if (sess.role !== 'operator') return res.status(403).json({ error: 'operator only' });
+  const stopId = typeof req.query.stop_id === 'string' ? req.query.stop_id : '';
+  // Strict UUID guard — anything else is a bad request, not a 500.
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(stopId)) {
+    return res.status(400).json({ error: 'bad stop_id' });
+  }
+  try {
+    const sb = supabase();
+
+    // Same NY-local date math as handleRevenueGet. Duplicated locally to keep
+    // this handler self-contained; the alternative is a cross-handler refactor
+    // for one feature, which is more risk than it buys.
+    const nyNow = () => {
+      const s = new Date().toLocaleString('en-US', { timeZone: 'America/New_York' });
+      return new Date(s);
+    };
+    const iso = d => {
+      const y = d.getFullYear(), m = String(d.getMonth()+1).padStart(2,'0'), day = String(d.getDate()).padStart(2,'0');
+      return `${y}-${m}-${day}`;
+    };
+    const now = nyNow();
+    const todayIso = iso(now);
+
+    // Paged pull (the 1,000-row cap bit us once already on handleRevenueGet).
+    // One stop's history is well under 1k rows, but we page anyway so a future
+    // long-lived stop can't silently truncate.
+    async function fetchStopReturnsPaged() {
+      const out = [];
+      for (let from = 0; ; from += 1000) {
+        const { data, error } = await sb.from('returns')
+          .select('for_date,sold_singles,sold_doubles,sold_cents,submitted_by,submitted_at')
+          .eq('stop_id', stopId)
+          .order('for_date').order('submitted_at')
+          .range(from, from + 999);
+        if (error) throw error;
+        if (!data || !data.length) break;
+        out.push(...data);
+        if (data.length < 1000) break;
+      }
+      return out;
+    }
+
+    const [returns, stopR, peopleR] = await Promise.all([
+      fetchStopReturnsPaged(),
+      sb.from('stops').select('id,name,route_key,shorts').eq('id', stopId).maybeSingle(),
+      sb.from('people').select('id,name'),
+    ]);
+    if (stopR.error) throw stopR.error;
+    if (peopleR.error) throw peopleR.error;
+    if (!stopR.data) return res.status(404).json({ error: 'stop not found' });
+    const stop = stopR.data;
+
+    const nameBySub = Object.create(null);
+    peopleR.data.forEach(p => { nameBySub[p.id] = p.name; });
+
+    // Period boundaries, all NY-local, all inclusive.
+    const weekFrom = (() => {
+      const d = new Date(now); const dow = d.getDay();
+      d.setDate(d.getDate() - (dow === 0 ? 6 : dow - 1));
+      return iso(d);
+    })();
+    const monthFrom = iso(new Date(now.getFullYear(), now.getMonth(), 1));
+    const quarterFrom = iso(new Date(now.getFullYear(), Math.floor(now.getMonth() / 3) * 3, 1));
+    const ytdFrom = iso(new Date(now.getFullYear(), 0, 1));
+    const annualFrom = (() => {
+      const d = new Date(now); d.setDate(d.getDate() - 364);
+      return iso(d);
+    })();
+
+    // Aggregate a return list between two inclusive ISO dates (or over all of
+    // `returns` if from/to are null — the lifetime bucket).
+    function bucket(fromIso, toIso) {
+      const out = { from: fromIso, to: toIso, revenue_cents: 0, units: 0, singles: 0, doubles: 0, submissions: 0, days_covered: 0 };
+      const days = new Set();
+      for (const r of returns) {
+        if (fromIso && r.for_date < fromIso) continue;
+        if (toIso   && r.for_date > toIso)   continue;
+        const s = r.sold_singles || 0, d = r.sold_doubles || 0, c = r.sold_cents || 0;
+        out.revenue_cents += c;
+        out.singles += s; out.doubles += d; out.units += s + d;
+        out.submissions++;
+        days.add(r.for_date);
+      }
+      out.days_covered = days.size;
+      return out;
+    }
+
+    const periods = {
+      week:     { label: 'This week',        ...bucket(weekFrom,    todayIso) },
+      month:    { label: 'Month-to-date',    ...bucket(monthFrom,   todayIso) },
+      quarter:  { label: 'Quarter-to-date',  ...bucket(quarterFrom, todayIso) },
+      ytd:      { label: 'Year-to-date',     ...bucket(ytdFrom,     todayIso) },
+      annual:   { label: 'Last 12 months',   ...bucket(annualFrom,  todayIso) },
+      lifetime: { label: 'All time',         ...bucket(null,        null)     },
+    };
+
+    // 12-month series ending with the current month, one bucket per calendar
+    // month. Months with no returns show as zero so the chart has a continuous
+    // x-axis.
+    const monthlyMap = Object.create(null);
+    for (const r of returns) {
+      const k = r.for_date.slice(0, 7) + '-01';
+      if (!monthlyMap[k]) monthlyMap[k] = { for_date: k, revenue_cents: 0, units: 0 };
+      monthlyMap[k].revenue_cents += r.sold_cents || 0;
+      monthlyMap[k].units         += (r.sold_singles || 0) + (r.sold_doubles || 0);
+    }
+    const monthly = [];
+    {
+      const start = new Date(now.getFullYear(), now.getMonth() - 11, 1);
+      for (let i = 0; i < 12; i++) {
+        const d = new Date(start); d.setMonth(start.getMonth() + i);
+        const k = iso(d).slice(0, 7) + '-01';
+        monthly.push(monthlyMap[k] || { for_date: k, revenue_cents: 0, units: 0 });
+      }
+    }
+
+    // Last 10 submissions, newest first.
+    const recent = [...returns]
+      .sort((a, b) => {
+        if (a.submitted_at && b.submitted_at) return a.submitted_at < b.submitted_at ? 1 : -1;
+        return a.for_date < b.for_date ? 1 : -1;
+      })
+      .slice(0, 10)
+      .map(r => ({
+        for_date: r.for_date,
+        submitted_at: r.submitted_at,
+        submitted_by_name: nameBySub[r.submitted_by] || 'Unknown',
+        singles: r.sold_singles || 0,
+        doubles: r.sold_doubles || 0,
+        units: (r.sold_singles || 0) + (r.sold_doubles || 0),
+        revenue_cents: r.sold_cents || 0,
+      }));
+
+    return res.status(200).json({
+      stop: { id: stop.id, name: stop.name, route_key: stop.route_key, shorts: !!stop.shorts },
+      periods,
+      monthly,
+      recent,
+      total_returns: returns.length,
+    });
+  } catch (err) {
+    console.error('stop-detail GET:', err && (err.stack || err.message || err));
+    return res.status(500).json({ error: 'server error' });
+  }
+}
+
 module.exports = async function handler(req, res) {
   res.setHeader('Cache-Control', 'no-store');
   const resource = typeof (req.query && req.query.resource) === 'string' ? req.query.resource : '';
@@ -1752,6 +1903,14 @@ module.exports = async function handler(req, res) {
     const sess = await requireRole(req, res, ['operator']);
     if (!sess) return;
     if (req.method === 'GET') return handleRevenueGet(req, res, sess);
+    res.setHeader('Allow', 'GET');
+    return res.status(405).json({ error: 'method not allowed' });
+  }
+
+  if (resource === 'stop-detail') {
+    const sess = await requireRole(req, res, ['operator']);
+    if (!sess) return;
+    if (req.method === 'GET') return handleStopDetailGet(req, res, sess);
     res.setHeader('Allow', 'GET');
     return res.status(405).json({ error: 'method not allowed' });
   }
