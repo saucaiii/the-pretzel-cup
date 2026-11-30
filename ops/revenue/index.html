@@ -85,9 +85,9 @@
 /* Per-stop drilldown modal (opened by clicking a stop row). */
 .modal-backdrop { position: fixed; inset: 0; background: rgba(0,0,0,0.6); z-index: 50; display: none; }
 .modal-backdrop[aria-hidden="false"] { display: block; }
-.modal { position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%); z-index: 51; width: min(960px, calc(100vw - 32px)); max-height: calc(100vh - 48px); overflow-y: auto; background: var(--bg-1); border: 1px solid var(--line); border-radius: var(--radius-md); box-shadow: 0 24px 64px rgba(0,0,0,0.5); display: none; }
+.modal { position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%); z-index: 51; width: min(960px, calc(100vw - 32px)); max-height: calc(100vh - 48px); overflow-y: auto; background: var(--ppf-green); border: 1px solid var(--line-2); border-radius: var(--radius-md); box-shadow: 0 24px 64px rgba(0,0,0,0.5); display: none; }
 .modal[aria-hidden="false"] { display: block; }
-.modal-head { position: sticky; top: 0; z-index: 1; display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; padding: 18px 22px; background: var(--bg-2); border-bottom: 1px solid var(--line); }
+.modal-head { position: sticky; top: 0; z-index: 1; display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; padding: 18px 22px; background: var(--ppf-green-deep); border-bottom: 1px solid var(--line); }
 .modal-head .mh-title { font-family: var(--display); font-size: 18px; letter-spacing: 0.01em; color: var(--ink); line-height: 1.2; }
 .modal-head .mh-sub { font-family: var(--display); font-size: 11px; letter-spacing: 0.14em; color: var(--ink-3); text-transform: uppercase; margin-top: 4px; }
 .modal-close { background: transparent; border: 1px solid var(--line-2); color: var(--ink-2); font-size: 18px; line-height: 1; width: 32px; height: 32px; border-radius: 999px; cursor: pointer; flex-shrink: 0; }
