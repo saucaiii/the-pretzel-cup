@@ -1,53 +1,98 @@
-# plan: photo-anchor-fix
+# Plan — per-stop drilldown modal on ops/revenue
 
-**Risk:** medium (endpoint + public UI constant; no DB, no secrets).
+## Risk
+
+Medium. Touches `api/schedule.js` (a non-`_lib` endpoint) and the operator-only
+`ops/revenue/index.html`. No schema changes, no auth touching, no deploy
+automation. Standard review + merge gate.
 
 ## Goal
-Fix a one-day-off bug in the bi-weekly box-photo cadence shipped in PR #58.
-The anchor was set to **2026-12-05** which is a Saturday. Driver photo
-days run **every other Friday**, so the anchor must be **2026-12-04**
-(a Friday). Without this fix, the first scheduled photo day lands on a
-Saturday and the 14-day cadence is shifted by one day forever.
 
-## Scope
-- `api/driver/submit.js` — rename comment, update `PHOTO_ANCHOR_ISO`.
-- `driver/index.html` — update mirrored `ANCHOR` in the `PhotoDay`
-  module.
+Let an operator click any stop on the revenue page and see that one stop's
+performance across W / M / Q / YTD / Annual / Lifetime in a modal pop-up, plus
+a last-12-months bar chart and last-10 submissions list.
 
-The applied migration `supabase/migrations/p25_route_photo_submissions.sql`
-contains an informational comment with the wrong date. Not touched: a
-committed-and-applied migration should not be rewritten, and the comment
-is historical, not functional.
+User also asked for this to work from the by-route drilldown's nested stop
+rows, not just the by-stop table.
+
+## Scope — exactly these files
+
+- `api/schedule.js`          (add `handleStopDetailGet`, route it from `?resource=stop-detail&stop_id=<uuid>`)
+- `ops/revenue/index.html`   (modal CSS, render, wire click handlers on stop rows in by-route nested table AND by-stop table)
+
+No new files, no schema, no new serverless function (we fold into the existing
+`/api/schedule` endpoint — Hobby-tier 12-function cap is respected).
 
 ## Steps
-1. Edit `api/driver/submit.js`: `PHOTO_ANCHOR_ISO = '2026-12-04'` and
-   update the adjacent comment ("Anchor: Friday 2026-12-04").
-2. Edit `driver/index.html`: `const ANCHOR = '2026-12-04';`.
-3. Run `node .agent/anchor-check.mjs` (temp smoke) to verify
-   `isPhotoDay('2026-12-04')` is true and `isPhotoDay('2026-12-05')`
-   is false; verify the next 4 photo days are Fridays.
-4. `npm test` — must stay at the baseline 75/77 (qr-config +
-   scan-redirect are pre-existing).
-5. Commit on `agent/photo-anchor-fix`, push, open PR.
+
+1. **API: `handleStopDetailGet(req, res, sess)`** in `api/schedule.js`.
+   - Operator-only (matches handleRevenueGet).
+   - Input: `stop_id` (uuid), validated.
+   - Pulls the lifetime of `returns` for that one stop (paged with the same
+     1000-row cap workaround already in `fetchReturnsPaged`).
+   - Also pulls `stops` row for name/route/shorts flag, and the `people` names
+     for the recent submissions.
+   - Computes period summaries using NY-local date math (reuse the `nyNow`/
+     `iso` helpers — factor them out of `handleRevenueGet` into module scope
+     to avoid duplication).
+   - Returns:
+     ```
+     {
+       stop: { id, name, route_key, shorts },
+       periods: {
+         week:     { label, from, to, revenue_cents, units, singles, doubles, submissions, days_covered },
+         month:    { ... },
+         quarter:  { ... },
+         ytd:      { ... },
+         annual:   { ... },
+         lifetime: { ... }
+       },
+       monthly: [{ for_date: 'YYYY-MM-01', revenue_cents, units }, ...],   // last 12 complete + current months
+       recent:  [{ for_date, submitted_by_name, singles, doubles, units, revenue_cents, submitted_at }, ...]  // last 10
+     }
+     ```
+   - Route from the existing dispatcher where the other resource keys are
+     branched (`resource === 'stop-detail'` for GET).
+
+2. **UI: modal in `ops/revenue/index.html`.**
+   - Modal shell (dialog element or absolute-positioned overlay) with:
+     - Title: stop name + Shorts chip + route_key
+     - 6 small period cards in a grid (Week / Month / Quarter / YTD / Annual / Lifetime), each showing revenue + units + days
+     - 12-month bar chart (same hover-tip pattern as the existing spark)
+     - Recent submissions table
+   - Click handlers:
+     - By-stop table: make each row a drill-trigger (`cursor: pointer`, same chevron is fine or just underline-on-hover; row click opens modal).
+     - By-route table's nested stop table: same click wiring on its rows.
+   - Modal closes on backdrop click, ESC, or X.
+   - Fetches on open: `GET /api/schedule?resource=stop-detail&stop_id=<id>`.
+     `cache: 'no-store'` to match the rest of the page.
 
 ## Success criteria
-- `isPhotoDay('2026-12-04') === true`.
-- `isPhotoDay('2026-12-05') === false`.
-- Next four photo days: 2026-12-04, 2026-12-18, 2027-01-01, 2027-01-15
-  — all Fridays.
-- `npm test` baseline unchanged.
-- Scope check passes.
+
+Quantitative
+- `api/schedule.js` and `ops/revenue/index.html` are the only changed files.
+- `scope-check` CI step reports those two files (and CI still records "No tests configured"; nothing else here to break).
+- CodeQL produces no new alerts.
+- Payload for `stop-detail` stays under ~20 KB for every stop (realistic — one stop has ~130 returns a year).
+
+Qualitative
+- Click a stop on the by-stop table → modal opens, six period tiles populated, 12-month bar chart populated, last 10 submissions listed.
+- Click a stop inside the by-route drilldown → same modal with same data for that stop.
+- Close by X, backdrop, or ESC — all work.
+- Modal numbers for the current week's period tile match the by-stop table's current-window numbers when the main window is set to Weekly (sanity check — same pipeline, same stop).
+- Nothing breaks on the existing summary, by_driver, by_driver_day, daily, or Δ chips.
 
 ## Risks + mitigations
-- **Prod drift between endpoint and client:** both constants must move
-  together or the client will show the banner on a day the server
-  rejects. Mitigation: single PR, both files edited, smoke before push.
-- **Already-written DB rows** (if any driver submitted today thinking
-  it was a photo day): none expected — today is 2026-11-27, feature
-  shipped a few hours ago, first photo day was never going to be today.
-  Verified by: `select count(*) from route_photo_submissions;` returns 0
-  (user confirmed post-merge; no drivers on the route today).
 
-## Rollback
-`git revert <sha>` on `main`. Vercel redeploys previous commit. No
-migrations to roll back.
+- **Per-stop lifetime pull paging.** One stop's returns history easily fits in one 1000-row page but we page anyway with the existing helper pattern, so we never have the "only 1000 rows" bug again.
+- **Shared date helpers.** Moving `nyNow` / `iso` from inside `handleRevenueGet` to module scope is the one refactor. Done conservatively — same code, just moved up — so `handleRevenueGet` still behaves identically.
+- **Modal click bubbling into the route drilldown row.** A nested `<tr>` click inside an already-expanded route detail must `stopPropagation` so the route row doesn't collapse when you click a stop inside it.
+- **No new MCP/tools/hooks changed.** This is medium, not high — no plan approval gate needed, just scope widening + human review on the PR.
+
+## Rollback / escalation
+
+Revert the one PR. The new `?resource=stop-detail` branch is additive; existing clients ignore it. No data, no schema, no deploy pipeline changed.
+
+## Agents
+
+Just implementer. No DB, no migrations, no multi-agent handoffs. Reviewer step runs on the PR via existing CI + manual review.
