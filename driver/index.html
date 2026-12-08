@@ -493,6 +493,18 @@ const PhotoDay = (() => {
     const d = daysBetween(ANCHOR, iso);
     return d >= 0 && d % PERIOD === 0;
   }
+  // The photo prompt tracks the DRIVER'S physical visit day (today in the
+  // browser's local time), not the sheet's for_date. The sheet is the
+  // previous day's returns ("log yesterday today"); a banner tied to that
+  // would fire on Saturday for Friday's route, when the driver is already
+  // home. Server endpoints key photo rows by the forDate we send here, so
+  // Friday's uploads land at for_date=Friday and Saturday's submit gate
+  // (which looks up yesterday=Friday) finds them.
+  function todayIso() {
+    const d = new Date();
+    const y = d.getFullYear(), m = String(d.getMonth()+1).padStart(2,'0'), day = String(d.getDate()).padStart(2,'0');
+    return `${y}-${m}-${day}`;
+  }
 
   // Per-stop state kept in a Map keyed by stopId. { done: boolean, folderLink?: string }
   let state = { active: false, forDate: null, routeKey: null, stopsTotal: 0, photosCount: 0, folderLink: null, telegramPosted: false, byStop: Object.create(null), status: {} };
@@ -507,7 +519,7 @@ const PhotoDay = (() => {
   }
 
   async function onRouteLoaded() {
-    const forDate = _plan && _plan.for_date;
+    const forDate = todayIso();
     const routeKey = _plan && _plan.route && _plan.route.key;
     state.active = isPhotoDay(forDate);
     state.forDate = forDate;

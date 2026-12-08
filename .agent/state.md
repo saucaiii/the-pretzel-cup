@@ -1,28 +1,26 @@
 # Working memory (short-term). Keep under 60 lines.
-Branch: agent/photo-anchor-fix
-Task: photo-anchor-fix
-Status: plan drafted, awaiting human to widen scope + approve
-Started: 2026-11-27
+Branch: agent/photo-visit-date
+Task: photo-visit-date
+Status: edit applied, smoke green, ready to commit
+Started: 2026-12-08
 
 ## Plan
 - Full plan at .agent/plan.md. Risk: medium.
-- Fix anchor 2026-12-05 (Saturday) → 2026-12-04 (Friday) in submit.js
-  and driver/index.html. First real photo day was shipping on a
-  Saturday; user caught it.
+- Drivers saw photo banner on Sat 12-05, not Fri 12-04. Root cause:
+  client checks isPhotoDay(for_date) where for_date defaults to
+  yesterday (Form semantic). Switch client to isPhotoDay(todayIso()).
+  Server already correct.
 
 ## Progress
-- Branch created.
-- Plan written.
-- Edit attempt blocked by scope guard (expected — scope.txt still
-  carries the previous signin-dual-role files).
+- Branch agent/photo-visit-date created.
+- Plan approved (hash recorded).
+- Edited driver/index.html: added todayIso() helper, switched
+  onRouteLoaded to use it.
+- Smoke test .agent/visit-date-check.mjs: 12/12 green.
+  - Fri 12-04 → banner fires; Sat 12-05 → no banner.
+  - Fri 12-18, 2027-01-01 → fires. Sat 12-19 + Wed 12-16 → no.
+- npm test: 75/77 (baseline).
 
-## Awaiting human
-1. Update `.agent-control/scope.txt` to:
-   ```
-   api/driver/submit.js
-   driver/index.html
-   ```
-2. Run `scripts/agent/approve-plan.sh` to record this plan's hash.
-
-## After approval
-- Two one-line edits, smoke test, commit, push, PR.
+## Next
+- Commit, push, PR.
+- Human merges + npm run deploy.
