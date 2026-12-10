@@ -22,6 +22,7 @@ async function handleRoster(res) {
     const { data, error } = await supabase()
       .from('people')
       .select('name, role, created_at')
+      .eq('active', true)   // p27: people who have left are not offered
       .order('created_at', { ascending: true });
     if (error) throw error;
     const people = (data || [])

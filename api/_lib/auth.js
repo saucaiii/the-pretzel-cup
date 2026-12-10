@@ -22,7 +22,9 @@ const JWT_ALG = 'HS256';
 const SESSION_SECONDS = 60 * 60 * 24 * 30;
 
 let _supabase = null;
+let _supabaseForTests = null;
 function supabase() {
+  if (_supabaseForTests) return _supabaseForTests;
   if (_supabase) return _supabase;
   const url = process.env.SUPABASE_URL;
   const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
@@ -65,10 +67,73 @@ function parseCookies(header) {
   return out;
 }
 
+// ─── Session revocation ──────────────────────────────────────
+// The JWT alone is valid for 30 days, so a person who has left would
+// keep access on any device they were signed in on. Every staff session
+// is therefore re-checked against people.active (migration p27).
+//
+// Cost: one small read per person per warm function per minute. The
+// trade-off is that a deactivated person can keep access for up to
+// ACTIVE_TTL_MS on a function that had them cached.
+//
+// Store-portal sessions (role 'store') carry a stop id as subject, not
+// a person id, and are not checked here.
+const ACTIVE_TTL_MS = 60 * 1000;
+const ACTIVE_CACHE_MAX = 500;
+const _activeCache = new Map(); // person id -> { ok: boolean, at: ms }
+
+function rememberActive(sub, ok) {
+  if (_activeCache.size >= ACTIVE_CACHE_MAX) _activeCache.clear();
+  _activeCache.set(sub, { ok, at: Date.now() });
+  return ok;
+}
+
+// True when the DB says "that column does not exist": the code was
+// deployed before p27 was applied. 42703 is Postgres undefined_column;
+// PGRST204 is PostgREST's "column not found in the schema cache".
+function isMissingColumn(error) {
+  const code = error && error.code;
+  return code === '42703' || code === 'PGRST204';
+}
+
+// Never throws. Missing person or active=false -> false.
+async function personIsActive(sub) {
+  if (typeof sub !== 'string' || !sub) return false;
+  const hit = _activeCache.get(sub);
+  if (hit && Date.now() - hit.at < ACTIVE_TTL_MS) return hit.ok;
+  try {
+    const { data, error } = await supabase()
+      .from('people').select('active').eq('id', sub).maybeSingle();
+    if (error) {
+      // Pre-migration: let everyone through rather than lock the whole
+      // team out. Goes away once p27 is applied.
+      if (isMissingColumn(error)) return rememberActive(sub, true);
+      throw error;
+    }
+    return rememberActive(sub, !!data && data.active === true);
+  } catch (err) {
+    console.error('session active check failed:', err && (err.message || err));
+    // DB trouble: keep the last answer we had for this person, however
+    // old. With no answer at all, refuse; the cookie stays, so the next
+    // request retries.
+    return hit ? hit.ok : false;
+  }
+}
+
+// Drop the cached answer so a change made on this function instance
+// applies at once (other warm instances catch up within the TTL).
+function forgetSession(sub) {
+  if (sub) _activeCache.delete(sub);
+}
+
 async function readSession(req) {
   const token = parseCookies(req.headers.cookie)[COOKIE_NAME];
   if (!token) return null;
-  return await verifySession(token);
+  const payload = await verifySession(token);
+  if (!payload) return null;
+  if (payload.role === 'store') return payload;
+  if (!(await personIsActive(payload.sub))) return null;
+  return payload;
 }
 
 function setSessionCookie(res, token) {
@@ -112,4 +177,8 @@ module.exports = {
   setSessionCookie,
   clearSessionCookie,
   requireRole,
+  forgetSession,
+  // Test seams only. Never call these from route code.
+  __setSupabaseForTests(client) { _supabaseForTests = client || null; },
+  __resetSessionCache() { _activeCache.clear(); },
 };

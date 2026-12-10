@@ -62,7 +62,7 @@ async function handleDelete(req, res, sess) {
 // server-side since the real counts live in the DB and we don't want
 // to leak the staff roster via the frontend bundle.
 async function audienceSizes(sb) {
-  const { data, error } = await sb.from('people').select('role');
+  const { data, error } = await sb.from('people').select('role').eq('active', true);
   if (error) throw error;
   const out = { bakers: 0, drivers: 0, total: data.length };
   for (const row of data) {

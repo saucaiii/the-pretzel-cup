@@ -30,12 +30,17 @@ const stub = {
       return { data: rpcError ? null : rpcRows, error: rpcError };
     },
     from: (table) => ({
-      select: (cols) => ({
-        order: (col, opts) => Promise.resolve({
-          data: peopleError ? null : peopleRows,
-          error: peopleError,
-        }),
-      }),
+      select: (cols) => {
+        // p27: the roster query is select().eq('active', true).order().
+        const q = {
+          eq: () => q,
+          order: (col, opts) => Promise.resolve({
+            data: peopleError ? null : peopleRows,
+            error: peopleError,
+          }),
+        };
+        return q;
+      },
     }),
   }),
   signSession: async (payload) => {

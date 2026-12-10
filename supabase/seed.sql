@@ -19,7 +19,7 @@ insert into public.people (name, role, pin_hash) values
   ('Eric',     'driver',   crypt('0000', gen_salt('bf', 10))),
   ('Gary',     'driver',   crypt('0000', gen_salt('bf', 10))),
   ('Reetu',    'driver',   crypt('0000', gen_salt('bf', 10))),
-  ('Julianna', 'driver',   crypt('0000', gen_salt('bf', 10))),
+  ('James',    'driver',   crypt('0000', gen_salt('bf', 10))),
   ('Brandon',  'driver',   crypt('0000', gen_salt('bf', 10)))
 on conflict (name) do nothing;
 
@@ -40,7 +40,8 @@ on conflict (key) do update set label = excluded.label, display_order = excluded
 --   Eric:     FSQ route Mon-Fri
 --   Gary:     LYN route Mon-Sat
 --   Reetu:    FBW route 7 days
---   Julianna: FSQ Sat + LYN Sun
+--   James:    FSQ Sat + LYN Sun (took over in Dec 2026; see
+--             docs/runbooks/staff-change-2026-12.md)
 --   Brandon:  FSQ Sun
 
 -- Wipe then re-insert so the seed stays a true snapshot of this plan.
@@ -62,9 +63,9 @@ union all select p.id, 'driver'::user_role, 'Lynbrook route', 'LYN', array[1,2,3
 union all select p.id, 'driver'::user_role, 'Freeport/Baldwin route', 'FBW', array[0,1,2,3,4,5,6]
   from public.people p where p.name = 'Reetu'
 union all select p.id, 'driver'::user_role, 'Franklin Square route', 'FSQ', array[6]
-  from public.people p where p.name = 'Julianna'
+  from public.people p where p.name = 'James'
 union all select p.id, 'driver'::user_role, 'Lynbrook route', 'LYN', array[0]
-  from public.people p where p.name = 'Julianna'
+  from public.people p where p.name = 'James'
 union all select p.id, 'driver'::user_role, 'Franklin Square route', 'FSQ', array[0]
   from public.people p where p.name = 'Brandon';
 
