@@ -59,6 +59,13 @@ module.exports = async function handler(req, res) {
     const coverPersonId = (status === 'approved' && typeof body.coverPersonId === 'string') ? body.coverPersonId : null;
     try {
       const sb = supabase();
+      // A person who has left (p27) cannot be picked to cover.
+      if (coverPersonId) {
+        const { data: cover, error: ce } = await sb.from('people')
+          .select('id').eq('id', coverPersonId).eq('active', true).maybeSingle();
+        if (ce) throw ce;
+        if (!cover) return res.status(400).json({ error: 'cover person is not active' });
+      }
       const patch = { status, decided_by: sess.sub, decided_at: new Date().toISOString() };
       if (coverPersonId) patch.cover_person_id = coverPersonId;
       if (status === 'denied') patch.cover_person_id = null;  // clear a prior pick
@@ -132,6 +139,7 @@ module.exports = async function handler(req, res) {
         const { data: ops } = await sb.from('people')
           .select('telegram_handle')
           .eq('role', 'operator')
+          .eq('active', true)
           .not('telegram_handle', 'is', null);
         const operatorHandles = (ops || []).map(o => o.telegram_handle).filter(Boolean);
         await tg.sendTimeOffRequest({

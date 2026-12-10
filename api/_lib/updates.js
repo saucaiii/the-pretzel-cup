@@ -59,6 +59,7 @@ async function postUpdate({ title, body, audience, requiresAck, postedBy, effect
 async function mentionHandlesFor(sb, audience) {
   const roleQuery = sb.from('people')
     .select('telegram_handle,role')
+    .eq('active', true)
     .not('telegram_handle', 'is', null);
   if (audience.length > 0) {
     // 'bakers' → role=baker, 'drivers' → role=driver

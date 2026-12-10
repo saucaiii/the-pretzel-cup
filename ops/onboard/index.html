@@ -881,7 +881,7 @@ async function loadDrivers() {
     const r = await fetch('/api/schedule?resource=people', { credentials: 'same-origin', cache: 'no-store' });
     if (!r.ok) return;
     const { people } = await r.json();
-    const drivers = (people || []).filter(p => p.role === 'driver');
+    const drivers = (people || []).filter(p => p.role === 'driver' && p.active !== false);
     if (!drivers.length) return;
     const sel = $('#driver_name');
     sel.innerHTML = '<option value="">Select a driver</option>'

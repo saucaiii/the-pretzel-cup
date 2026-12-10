@@ -29,7 +29,7 @@
 //
 // Stops management is folded in here (not its own endpoint) because the
 // Vercel Hobby plan caps us at 12 serverless functions.
-const { supabase, requireRole } = require('./_lib/auth');
+const { supabase, requireRole, forgetSession } = require('./_lib/auth');
 const auto = require('./_lib/updates');
 const {
   stripeApi, singlePriceCents, doublePriceCents,
@@ -107,6 +107,7 @@ async function handleShiftsPost(req, res, sess) {
   if (!days)     return res.status(400).json({ error: 'days required (array of 0..6)' });
   try {
     const sb = supabase();
+    if (!(await isActivePerson(sb, personId))) return res.status(400).json({ error: 'person is not active' });
     const { data, error } = await sb.from('shifts').insert({
       person_id: personId, role, location, route_key: routeKey, days,
     }).select('id,person_id,role,location,route_key,days,people:person_id(name,role)').single();
@@ -158,11 +159,44 @@ async function handleShiftsPatch(req, res, sess) {
   }
 }
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const PEOPLE_COLS = 'id,name,role,telegram_handle,telegram_user_id,active,deactivated_at';
+
+// True only for a person who exists and is active (p27). Used wherever
+// an operator assigns standing work to someone.
+async function isActivePerson(sb, id) {
+  if (typeof id !== 'string' || !id) return false;
+  const { data, error } = await sb.from('people').select('id').eq('id', id).eq('active', true).maybeSingle();
+  if (error) throw error;
+  return !!data;
+}
+
+function parseBody(req) {
+  return typeof req.body === 'object' && req.body !== null
+    ? req.body
+    : (() => { try { return JSON.parse(req.body || '{}'); } catch { return {}; } })();
+}
+
+// The p27 SQL functions raise plain-text exceptions; turn the ones an
+// operator can cause into a clear answer instead of a 500.
+function peopleRpcError(res, error) {
+  const msg = String((error && error.message) || '');
+  if (/last active operator/i.test(msg)) return res.status(409).json({ error: 'You cannot deactivate the last active operator.' });
+  if (/transfer target/i.test(msg))      return res.status(400).json({ error: 'The person taking over must be active.' });
+  if (/same person/i.test(msg))          return res.status(400).json({ error: 'Pick a different person to take over.' });
+  if (/name taken/i.test(msg))           return res.status(409).json({ error: 'That name is already on the roster. Reactivate them instead.' });
+  if (/invalid (name|role|pin)/i.test(msg)) return res.status(400).json({ error: msg });
+  return null;
+}
+
+// Operator roster, including people who have left (active=false), so
+// they can be reactivated. Active people first.
 async function handlePeopleGet(req, res, sess) {
   if (sess.role !== 'operator') return res.status(403).json({ error: 'operator only' });
   try {
     const sb = supabase();
-    const { data, error } = await sb.from('people').select('id,name,role,telegram_handle,telegram_user_id').order('role').order('name');
+    const { data, error } = await sb.from('people').select(PEOPLE_COLS)
+      .order('active', { ascending: false }).order('role').order('name');
     if (error) throw error;
     return res.status(200).json({ people: data });
   } catch (err) {
@@ -171,13 +205,53 @@ async function handlePeopleGet(req, res, sess) {
   }
 }
 
+// PATCH /api/schedule?resource=people&id=<uuid>
+//   { telegram_handle }                 — link / unlink Telegram
+//   { active: false, transfer_to? }     — offboard: no sign-in, sessions
+//                                         end, shifts go to transfer_to
+//                                         (or are removed)
+//   { active: true, pin? }              — bring back with a starter PIN
 async function handlePeoplePatch(req, res, sess) {
   if (sess.role !== 'operator') return res.status(403).json({ error: 'operator only' });
-  const id = typeof (req.query && req.query.id) === 'string' ? req.query.id : '';
+  // Lowercased so the self-check and the session cache key match the
+  // JWT subject however the caller wrote the uuid.
+  const id = typeof (req.query && req.query.id) === 'string' ? req.query.id.trim().toLowerCase() : '';
   if (!id) return res.status(400).json({ error: 'id required' });
-  const body = typeof req.body === 'object' && req.body !== null
-    ? req.body
-    : (() => { try { return JSON.parse(req.body || '{}'); } catch { return {}; } })();
+  if (!UUID_RE.test(id)) return res.status(400).json({ error: 'id must be a uuid' });
+  const body = parseBody(req);
+
+  if ('active' in body) {
+    if (typeof body.active !== 'boolean') return res.status(400).json({ error: 'active must be true or false' });
+    try {
+      const sb = supabase();
+      let rpc;
+      if (body.active === false) {
+        if (id === sess.sub) return res.status(400).json({ error: 'You cannot deactivate yourself.' });
+        const transferTo = typeof body.transfer_to === 'string' && body.transfer_to ? body.transfer_to.trim().toLowerCase() : null;
+        if (transferTo && !UUID_RE.test(transferTo)) return res.status(400).json({ error: 'transfer_to must be a uuid' });
+        rpc = await sb.rpc('deactivate_person', { p_id: id, p_transfer_to: transferTo });
+      } else {
+        const pin = body.pin === undefined || body.pin === null || body.pin === '' ? '0000' : String(body.pin).trim();
+        if (!/^\d{4,6}$/.test(pin)) return res.status(400).json({ error: 'PIN must be 4-6 digits' });
+        rpc = await sb.rpc('reactivate_person', { p_id: id, p_pin: pin });
+      }
+      if (rpc.error) {
+        if (peopleRpcError(res, rpc.error)) return;
+        throw rpc.error;
+      }
+      if (rpc.data !== true) {
+        return res.status(404).json({ error: body.active ? 'Person not found, or already active.' : 'person not found' });
+      }
+      forgetSession(id);
+      const { data, error } = await sb.from('people').select(PEOPLE_COLS).eq('id', id).single();
+      if (error) throw error;
+      return res.status(200).json({ ok: true, person: data });
+    } catch (err) {
+      console.error('schedule people PATCH active:', err && (err.stack || err.message || err));
+      return res.status(500).json({ error: 'server error' });
+    }
+  }
+
   const patch = {};
   if ('telegram_handle' in body) {
     // Normalize: strip leading @, trim, lowercase for storage (we match
@@ -192,11 +266,39 @@ async function handlePeoplePatch(req, res, sess) {
   try {
     const sb = supabase();
     const { data, error } = await sb.from('people').update(patch).eq('id', id)
-      .select('id,name,role,telegram_handle,telegram_user_id').single();
+      .select(PEOPLE_COLS).single();
     if (error) throw error;
     return res.status(200).json({ ok: true, person: data });
   } catch (err) {
     console.error('schedule people PATCH:', err && (err.stack || err.message || err));
+    return res.status(500).json({ error: 'server error' });
+  }
+}
+
+// POST /api/schedule?resource=people  { name, role: baker|driver, pin? }
+// Adds a person through add_person() (p27). Operator seats are not
+// created here on purpose.
+async function handlePeoplePost(req, res, sess) {
+  if (sess.role !== 'operator') return res.status(403).json({ error: 'operator only' });
+  const body = parseBody(req);
+  const name = typeof body.name === 'string' ? body.name.trim() : '';
+  const role = body.role;
+  const pin  = body.pin === undefined || body.pin === null || body.pin === '' ? '0000' : String(body.pin).trim();
+  if (!name || name.length > 40) return res.status(400).json({ error: 'Name is required (40 characters at most).' });
+  if (!['baker', 'driver'].includes(role)) return res.status(400).json({ error: 'Role must be baker or driver.' });
+  if (!/^\d{4,6}$/.test(pin)) return res.status(400).json({ error: 'PIN must be 4-6 digits' });
+  try {
+    const sb = supabase();
+    const rpc = await sb.rpc('add_person', { p_name: name, p_role: role, p_pin: pin });
+    if (rpc.error) {
+      if (peopleRpcError(res, rpc.error)) return;
+      throw rpc.error;
+    }
+    const { data, error } = await sb.from('people').select(PEOPLE_COLS).eq('id', rpc.data).single();
+    if (error) throw error;
+    return res.status(200).json({ ok: true, person: data, starter_pin_is_default: pin === '0000' });
+  } catch (err) {
+    console.error('schedule people POST:', err && (err.stack || err.message || err));
     return res.status(500).json({ error: 'server error' });
   }
 }
@@ -797,6 +899,9 @@ async function handleRoutesPatch(req, res, sess) {
   if (Object.keys(patch).length === 0) return res.status(400).json({ error: 'nothing to update' });
   try {
     const sb = supabase();
+    if (patch.primary_driver_id && !(await isActivePerson(sb, patch.primary_driver_id))) {
+      return res.status(400).json({ error: 'person is not active' });
+    }
     const { data, error } = await sb.from('routes').update(patch).eq('key', key).select().single();
     if (error) throw error;
     return res.status(200).json({ ok: true, route: data });
@@ -1941,7 +2046,8 @@ module.exports = async function handler(req, res) {
     if (!sess) return;
     if (req.method === 'GET')   return handlePeopleGet(req, res, sess);
     if (req.method === 'PATCH') return handlePeoplePatch(req, res, sess);
-    res.setHeader('Allow', 'GET, PATCH');
+    if (req.method === 'POST')  return handlePeoplePost(req, res, sess);
+    res.setHeader('Allow', 'GET, PATCH, POST');
     return res.status(405).json({ error: 'method not allowed' });
   }
 
@@ -2001,7 +2107,9 @@ module.exports = async function handler(req, res) {
     const isoDays = days.map(iso);
 
     const [peopleR, shiftsR, offR] = await Promise.all([
-      sb.from('people').select('id,name,role').order('role').order('name'),
+      // Active people only (p27): this list feeds the shift editor, the
+      // cover picker and the team grids.
+      sb.from('people').select('id,name,role').eq('active', true).order('role').order('name'),
       sb.from('shifts').select('id,person_id,role,location,route_key,days'),
       sb.from('time_off_requests').select('id,person_id,requested_date,status,cover_person_id,people:person_id(name),cover:cover_person_id(name)')
         .in('requested_date', isoDays)

@@ -33,7 +33,12 @@ create table if not exists public.people (
   secondary_role user_role,
   pin_hash       text not null,
   telegram_id    bigint,
-  created_at     timestamptz not null default now()
+  created_at     timestamptz not null default now(),
+  -- Offboarding flag (p27). Never delete a person: history hangs off the
+  -- row. Use deactivate_person() / reactivate_person() / add_person()
+  -- from supabase/migrations/p27_people_active.sql.
+  active         boolean not null default true,
+  deactivated_at timestamptz
 );
 
 -- ─── routes ────────────────────────────────────────────────────────
@@ -160,6 +165,7 @@ begin
     select p.id, p.name, p.role, p.secondary_role
     from public.people p
     where p.name = p_name
+      and p.active
       and p.pin_hash = crypt(p_pin, p.pin_hash)
     limit 1;
 end

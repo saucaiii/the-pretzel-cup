@@ -15,7 +15,7 @@
 
 
 .card { background: var(--bg-2); border: 1px solid var(--line); border-radius: var(--radius-md); overflow: hidden; }
-.row { display: grid; grid-template-columns: 160px 100px 1fr 120px 100px; gap: 10px; align-items: center; padding: 12px 20px; border-top: 1px solid var(--line); font-size: 14px; }
+.row { display: grid; grid-template-columns: 160px 100px 1fr 120px 210px; gap: 10px; align-items: center; padding: 12px 20px; border-top: 1px solid var(--line); font-size: 14px; }
 .row:first-child { border-top: 0; }
 .row.header { background: rgba(0,0,0,0.1); font-family: var(--display); font-size: 11px; letter-spacing: 0.14em; color: var(--ink-3); text-transform: uppercase; }
 .row .who { font-weight: 700; }
@@ -34,10 +34,24 @@
 .chip { font-family: var(--display); font-size: 10px; letter-spacing: 0.14em; text-transform: uppercase; padding: 2px 8px; border-radius: 999px; }
 .chip.ok   { color: #5fd58c; border: 1px solid rgba(95,213,140,0.4); background: rgba(95,213,140,0.08); }
 .chip.fail { color: #f47572; border: 1px solid rgba(244,117,114,0.4); background: rgba(244,117,114,0.08); }
+.btn-ghost { background: transparent; color: var(--ink-2); border: 1px solid var(--line-2); border-radius: 6px; padding: 6px 12px; font-family: var(--display); font-size: 11px; letter-spacing: 0.14em; text-transform: uppercase; cursor: pointer; }
+.btn-ghost.danger { color: #f47572; border-color: rgba(244,117,114,0.45); }
+.btn-ghost:disabled { opacity: 0.5; cursor: not-allowed; }
+.row.inactive .who, .row.inactive .role { opacity: 0.55; }
+.bound.off { color: #f47572; border: 1px solid rgba(244,117,114,0.4); background: rgba(244,117,114,0.08); }
+.panel { grid-column: 1 / -1; background: rgba(0,0,0,0.14); border: 1px solid var(--line-2); border-radius: 8px; padding: 14px 16px; display: grid; gap: 10px; }
+.panel p { margin: 0; font-size: 13px; line-height: 1.55; color: var(--ink-2); }
+.panel .fields { display: flex; flex-wrap: wrap; gap: 10px; align-items: end; }
+.panel label, .add-form label { display: grid; gap: 4px; font-family: var(--display); font-size: 10px; letter-spacing: 0.14em; text-transform: uppercase; color: var(--ink-3); }
+.panel select, .panel input, .add-form select, .add-form input { background: var(--bg); border: 1px solid var(--line-2); border-radius: 6px; padding: 7px 10px; color: var(--ink); font-family: var(--body); font-size: 14px; min-width: 150px; }
+.panel .err, .add-form .err { color: #f47572; font-size: 13px; }
+.section-title { font-family: var(--display); font-size: 12px; letter-spacing: 0.16em; text-transform: uppercase; color: var(--ink-3); margin: 28px 0 10px; }
+.add-form { background: var(--bg-2); border: 1px solid var(--line); border-radius: var(--radius-md); padding: 16px 20px; display: flex; flex-wrap: wrap; gap: 12px; align-items: end; }
+.add-form .hint { flex-basis: 100%; font-size: 13px; color: var(--ink-3); line-height: 1.55; }
 .note { font-size: 13px; color: var(--ink-3); margin-top: 16px; line-height: 1.6; }
 .note b { color: var(--ink-2); }
 
-@media (max-width: 820px) {
+@media (max-width: 960px) {
   .row { grid-template-columns: 1fr; gap: 6px; }
   .row.header { display: none; }
   .row-actions { justify-content: flex-start; }
@@ -84,11 +98,35 @@
         <div>Person</div>
         <div>Role</div>
         <div>Telegram handle</div>
-        <div>Bound</div>
+        <div>Status</div>
         <div></div>
       </div>
       <div id="rows"></div>
     </div>
+
+    <div class="note">
+      <b>When someone leaves:</b> press Deactivate. They can no longer sign in, any phone they are signed in on is signed out within about a minute, and their Telegram link is removed. Their past returns and photos keep their name. Nobody is ever deleted.
+    </div>
+
+    <h2 class="section-title">Add a baker or driver</h2>
+    <form class="add-form" id="add-form" autocomplete="off">
+      <label>Name
+        <input type="text" id="add-name" maxlength="40" required>
+      </label>
+      <label>Role
+        <select id="add-role">
+          <option value="driver">Driver</option>
+          <option value="baker">Baker</option>
+        </select>
+      </label>
+      <label>Starter PIN (optional)
+        <input type="text" id="add-pin" inputmode="numeric" pattern="[0-9]{4,6}" maxlength="6" placeholder="0000">
+      </label>
+      <button type="submit" class="btn-sm" id="add-btn">Add person</button>
+      <span class="chip" id="add-chip" hidden></span>
+      <div class="err" id="add-err" role="alert" hidden></div>
+      <div class="hint">Leave the PIN empty to use 0000, which makes them choose their own PIN at first sign-in. Everyone knows 0000, so the account is open until they do. Set a private 4 to 6 digit PIN here and tell them yourself if that matters. Give them shifts in <a href="/ops/shifts">Shifts</a>.</div>
+    </form>
 
     <div class="note">
       <b>How to find your handle:</b> in Telegram, Settings → Edit profile → Username. If they don't have one yet, they can set one for free (and still show their real name in chats).
@@ -101,6 +139,7 @@ const $ = s => document.querySelector(s);
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 
 let _people = [];
+let _me = null;   // { name, role, sub } of the signed-in operator
 
 async function boot() {
   const next = encodeURIComponent(location.pathname + location.search);
@@ -112,6 +151,7 @@ async function boot() {
     document.getElementById('boot').style.display = 'none';
     document.getElementById('app').hidden = false;
     $('#user-tag').textContent = me.name;
+    _me = me;
     initApp();
   } catch (e) { location.replace('/signin?next=' + next); }
 }
@@ -122,8 +162,47 @@ function initApp() {
     try { await fetch('/api/auth/me', { method: 'POST', credentials: 'same-origin' }); } catch (e) {}
     location.replace('/signin');
   };
+  $('#add-form').addEventListener('submit', addPerson);
   loadPeople();
 }
+
+async function addPerson(ev) {
+  ev.preventDefault();
+  const btn = $('#add-btn'), chip = $('#add-chip'), err = $('#add-err');
+  const payload = { name: $('#add-name').value.trim(), role: $('#add-role').value };
+  const pin = $('#add-pin').value.trim();
+  if (pin) payload.pin = pin;
+  err.hidden = true; chip.hidden = true; btn.disabled = true;
+  try {
+    const r = await fetch('/api/schedule?resource=people', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, credentials: 'same-origin',
+      body: JSON.stringify(payload),
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || r.status);
+    $('#add-name').value = ''; $('#add-pin').value = '';
+    chip.hidden = false; chip.className = 'chip ok'; chip.textContent = 'Added';
+    setTimeout(() => { chip.hidden = true; }, 2400);
+    await loadPeople();
+  } catch (e) {
+    err.hidden = false; err.textContent = String(e.message || 'Could not add this person.');
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function patchPerson(id, payload) {
+  const r = await fetch(`/api/schedule?resource=people&id=${encodeURIComponent(id)}`, {
+    method: 'PATCH', headers: { 'Content-Type': 'application/json' }, credentials: 'same-origin',
+    body: JSON.stringify(payload),
+  });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || r.status);
+  return j.person;
+}
+
+const isActive = p => p.active !== false;   // older API without the flag: everyone is active
+const fmtDate = iso => { const d = new Date(iso); return isNaN(d) ? '' : d.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' }); };
 
 async function loadPeople() {
   try {
@@ -137,24 +216,110 @@ async function loadPeople() {
 }
 
 function render() {
-  $('#rows').innerHTML = _people.map(p => `
-    <div class="row" data-id="${esc(p.id)}">
+  $('#rows').innerHTML = _people.map(p => {
+    const active = isActive(p);
+    const isMe = _me && p.id === _me.sub;
+    const status = active
+      ? `<span class="bound ${p.telegram_user_id ? 'yes' : 'no'}">${p.telegram_user_id ? 'Linked' : 'Pending'}</span>`
+      : `<span class="bound off" title="${esc(p.deactivated_at ? 'Since ' + fmtDate(p.deactivated_at) : '')}">Inactive</span>`;
+    const toggle = active
+      ? (isMe ? '' : `<button type="button" class="btn-ghost danger" data-k="deactivate">Deactivate</button>`)
+      : `<button type="button" class="btn-ghost" data-k="reactivate">Reactivate</button>`;
+    return `
+    <div class="row${active ? '' : ' inactive'}" data-id="${esc(p.id)}">
       <div class="who">${esc(p.name)}</div>
       <div class="role">${esc(p.role)}</div>
       <div class="handle-row">
         <span class="at">@</span>
-        <input type="text" data-k="handle" value="${esc(p.telegram_handle || '')}" placeholder="telegram_username" maxlength="40">
+        <input type="text" data-k="handle" value="${esc(p.telegram_handle || '')}" placeholder="telegram_username" maxlength="40" aria-label="Telegram handle for ${esc(p.name)}"${active ? '' : ' disabled'}>
       </div>
-      <div>
-        <span class="bound ${p.telegram_user_id ? 'yes' : 'no'}">${p.telegram_user_id ? 'Linked' : 'Pending'}</span>
-      </div>
+      <div data-k="status">${status}</div>
       <div class="row-actions">
         <span class="chip" data-k="chip" hidden></span>
-        <button type="button" class="btn-sm" data-k="save" disabled>Save</button>
+        ${active ? '<button type="button" class="btn-sm" data-k="save" disabled>Save</button>' : ''}
+        ${toggle}
       </div>
+    </div>`;
+  }).join('');
+  document.querySelectorAll('#rows [data-id]').forEach(bindRow);
+}
+
+// Inline confirm panel under a row. One open at a time.
+function closePanels() { document.querySelectorAll('#rows .panel').forEach(n => n.remove()); }
+
+function openDeactivate(row, person) {
+  closePanels();
+  const others = _people.filter(p => isActive(p) && p.id !== person.id);
+  const sameRole = others.filter(p => p.role === person.role);
+  const rest = others.filter(p => p.role !== person.role);
+  const opt = p => `<option value="${esc(p.id)}">${esc(p.name)} (${esc(p.role)})</option>`;
+  const panel = document.createElement('div');
+  panel.className = 'panel';
+  panel.innerHTML = `
+    <p><b>Deactivate ${esc(person.name)}?</b> They will not be able to sign in, any signed-in phone is signed out within about a minute, and their Telegram link is removed. They are also removed as anyone's upcoming time-off cover. Their history stays. You can reactivate them later.</p>
+    <div class="fields">
+      <label>Hand their shifts to
+        <select data-k="to">
+          <option value="">No one (remove their shifts)</option>
+          ${sameRole.map(opt).join('')}${rest.map(opt).join('')}
+        </select>
+      </label>
+      <button type="button" class="btn-ghost danger" data-k="go">Deactivate ${esc(person.name)}</button>
+      <button type="button" class="btn-ghost" data-k="cancel">Cancel</button>
     </div>
-  `).join('');
-  document.querySelectorAll('[data-id]').forEach(bindRow);
+    <div class="err" data-k="err" role="alert" hidden></div>`;
+  row.appendChild(panel);
+  panel.querySelector('[data-k="cancel"]').onclick = closePanels;
+  const go = panel.querySelector('[data-k="go"]');
+  go.onclick = async () => {
+    const err = panel.querySelector('[data-k="err"]');
+    const to = panel.querySelector('[data-k="to"]').value;
+    go.disabled = true; err.hidden = true;
+    try {
+      const payload = { active: false };
+      if (to) payload.transfer_to = to;
+      await patchPerson(person.id, payload);
+      await loadPeople();
+    } catch (e) {
+      err.hidden = false; err.textContent = String(e.message || 'Could not deactivate.');
+      go.disabled = false;
+    }
+  };
+  panel.querySelector('[data-k="to"]').focus();
+}
+
+function openReactivate(row, person) {
+  closePanels();
+  const panel = document.createElement('div');
+  panel.className = 'panel';
+  panel.innerHTML = `
+    <p><b>Reactivate ${esc(person.name)}?</b> They can sign in again with the starter PIN below. Their old shifts and Telegram link are not restored.</p>
+    <div class="fields">
+      <label>Starter PIN (optional)
+        <input type="text" data-k="pin" inputmode="numeric" maxlength="6" placeholder="0000">
+      </label>
+      <button type="button" class="btn-sm" data-k="go">Reactivate</button>
+      <button type="button" class="btn-ghost" data-k="cancel">Cancel</button>
+    </div>
+    <div class="err" data-k="err" role="alert" hidden></div>`;
+  row.appendChild(panel);
+  panel.querySelector('[data-k="cancel"]').onclick = closePanels;
+  const go = panel.querySelector('[data-k="go"]');
+  go.onclick = async () => {
+    const err = panel.querySelector('[data-k="err"]');
+    const pin = panel.querySelector('[data-k="pin"]').value.trim();
+    go.disabled = true; err.hidden = true;
+    try {
+      const payload = { active: true };
+      if (pin) payload.pin = pin;
+      await patchPerson(person.id, payload);
+      await loadPeople();
+    } catch (e) {
+      err.hidden = false; err.textContent = String(e.message || 'Could not reactivate.');
+      go.disabled = false;
+    }
+  };
+  panel.querySelector('[data-k="pin"]').focus();
 }
 
 function bindRow(row) {
@@ -163,6 +328,11 @@ function bindRow(row) {
   const inp = row.querySelector('[data-k="handle"]');
   const btn = row.querySelector('[data-k="save"]');
   const chip = row.querySelector('[data-k="chip"]');
+  const deact = row.querySelector('[data-k="deactivate"]');
+  const react = row.querySelector('[data-k="reactivate"]');
+  if (deact) deact.onclick = () => openDeactivate(row, orig);
+  if (react) react.onclick = () => openReactivate(row, orig);
+  if (!btn) return;   // inactive row: nothing to edit
   const normalize = v => v.trim().replace(/^@/, '');
   const dirty = () => {
     const cur = normalize(inp.value);

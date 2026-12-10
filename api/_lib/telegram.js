@@ -137,11 +137,11 @@ async function handleCallback(sb, cq) {
   // Resolve the PPF person.
   let person = null;
   if (tgUserId) {
-    const { data: byId } = await sb.from('people').select('id,name,role,telegram_handle').eq('telegram_user_id', tgUserId).maybeSingle();
+    const { data: byId } = await sb.from('people').select('id,name,role,telegram_handle').eq('telegram_user_id', tgUserId).eq('active', true).maybeSingle();
     if (byId) person = byId;
   }
   if (!person && tgHandle) {
-    const { data: byHandle } = await sb.from('people').select('id,name,role,telegram_handle').ilike('telegram_handle', tgHandle).maybeSingle();
+    const { data: byHandle } = await sb.from('people').select('id,name,role,telegram_handle').ilike('telegram_handle', tgHandle).eq('active', true).maybeSingle();
     if (byHandle) {
       person = byHandle;
       await sb.from('people').update({ telegram_user_id: tgUserId }).eq('id', person.id);

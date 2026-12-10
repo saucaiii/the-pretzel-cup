@@ -34,7 +34,7 @@ Paste all three into chat. I'll handle `vercel env add` from there.
 
 ## 4. What's in the DB after seed
 
-- **People:** Mike (operator), Vic/Marcos/Tony (bakers), Eric/Gary/Reetu/Julianna/Brandon (drivers)
+- **People:** Mike (operator), Vic/Marcos/Tony (bakers), Eric/Gary/Reetu/James/Brandon (drivers)
 - **PIN:** everyone starts at **0000**. Mike should rotate each PIN after the login UI ships in P1. Until then, update via SQL:
   ```sql
   update public.people set pin_hash = crypt('1234', gen_salt('bf', 10)) where name = 'Vic';
