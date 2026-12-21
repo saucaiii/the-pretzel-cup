@@ -6,6 +6,15 @@ const require = createRequire(import.meta.url);
 process.env.APP_JWT_SECRET = 'test-secret-only-for-local-smoke-0123456789';
 process.env.TELEGRAM_CHAT_ID = '-1000';
 
+// Controllable clock: the photo gate uses today's date in New York.
+const RealDate = Date;
+let NOW = RealDate.parse('2026-12-18T20:00:00Z');   // Fri 3pm New York
+globalThis.Date = class extends RealDate {
+  constructor(...a) { if (a.length) super(...a); else super(NOW); }
+  static now() { return NOW; }
+};
+const setClock = iso => { NOW = RealDate.parse(iso); };
+
 const auth = require('../api/_lib/auth.js');
 
 // ── fake supabase ──────────────────────────────────────────────
@@ -105,6 +114,7 @@ let fails = 0;
 const ok = (cond, msg) => { console.log((cond ? 'PASS ' : 'FAIL ') + msg); if (!cond) fails++; };
 const jpeg = Buffer.alloc(4096, 7).toString('base64');
 const FRI = '2026-12-18';
+const THU = '2026-12-17';
 
 // 1. status before any upload
 let r = await call({ query: { action: 'photo-status', forDate: FRI, routeKey: 'TST' } });
@@ -131,7 +141,7 @@ ok(r.status === 400, 'non photo day refused');
 
 // 6. driver submit blocked at 1/2
 const entries = [{ stopId: 's1', soldSingles: 1, soldDoubles: 0 }, { stopId: 's2', soldSingles: 0, soldDoubles: 1 }];
-r = await call({ method: 'POST', body: { forDate: FRI, routeKey: 'TST', entries } });
+r = await call({ method: 'POST', body: { forDate: THU, routeKey: 'TST', entries } });
 ok(r.status === 409 && r.json.missing_count === 1, 'driver submit blocked with 1 missing');
 
 // 7. status lists done stop ids
@@ -141,23 +151,36 @@ ok(JSON.stringify(r.json.done_stop_ids) === '["s1"]', 'status done_stop_ids = [s
 // 8. upload s2 -> 2/2, then submit passes and posts Telegram once
 r = await call({ method: 'POST', query: { action: 'photo' }, body: { forDate: FRI, routeKey: 'TST', stopId: 's2', file: jpeg } });
 ok(r.json.photos_count === 2, 'upload s2 -> 2/2');
-r = await call({ method: 'POST', body: { forDate: FRI, routeKey: 'TST', entries } });
+r = await call({ method: 'POST', body: { forDate: THU, routeKey: 'TST', entries } });
 ok(r.status === 200 && r.json.telegram_posted, 'driver submit passes, telegram posted');
 ok(tgSent.length === 1 && tgSent[0].includes('/ops/photos?date=2026-12-18&route=TST'), 'telegram text has ops link');
-r = await call({ method: 'POST', body: { forDate: FRI, routeKey: 'TST', entries } });
+r = await call({ method: 'POST', body: { forDate: THU, routeKey: 'TST', entries } });
 ok(r.status === 200 && tgSent.length === 1, 're-submit does not post again');
 
 // 8b. stale row count (overlapping uploads): gate trusts storage, not the row
 const rowA = tables.route_photo_submissions.find(r => r.for_date === FRI);
 rowA.photos_count = 1;
 rowA.telegram_message_id = 42;
-r = await call({ method: 'POST', body: { forDate: FRI, routeKey: 'TST', entries } });
+r = await call({ method: 'POST', body: { forDate: THU, routeKey: 'TST', entries } });
 ok(r.status === 200 && r.json.photos_count === 2 && rowA.photos_count === 2, 'stale row count (1) does not block; gate recounts to 2 and fixes the row');
 
 // 8c. non-JPEG refused; link uses the production host even from a preview
 r = await call({ method: 'POST', query: { action: 'photo' }, body: { forDate: FRI, routeKey: 'TST', stopId: 's1', file: jpeg, mimeType: 'image/png' } });
 ok(r.status === 415, 'non-JPEG refused');
 ok(rowA.drive_folder_link.startsWith('https://the-pretzel-cup.vercel.app/ops/photos'), 'link uses production host');
+
+// 8d. THE REPORTED BUG: Saturday submit of Friday's sheet is never gated,
+//     even by a driver who uploaded no photos at all.
+setClock('2026-12-19T15:00:00Z');   // Sat 10am New York
+const DRIVER2 = '33333333-3333-3333-3333-333333333333';
+tables.people.push({ id: DRIVER2, name: 'Second Driver', active: true });
+r = await call({ method: 'POST', body: { forDate: FRI, routeKey: 'TST', entries }, who: DRIVER2 });
+ok(r.status === 200 && r.json.photo_day === false, 'Saturday: Friday sheet submits with no photos');
+// Late Friday night in New York (01:30 UTC Saturday) is still Friday: gated.
+setClock('2026-12-19T01:30:00Z');
+r = await call({ method: 'POST', body: { forDate: THU, routeKey: 'TST', entries }, who: DRIVER2 });
+ok(r.status === 409, 'Friday 8:30pm New York is still the photo day (UTC already Saturday)');
+setClock('2026-12-18T20:00:00Z');
 
 // 9. operator backfill on 12-04 with no photos
 r = await call({ method: 'POST', body: { forDate: '2026-12-04', routeKey: 'TST', entries }, who: OPER, role: 'operator' });

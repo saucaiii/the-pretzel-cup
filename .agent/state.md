@@ -27,14 +27,9 @@ Previous task (james-replaces-julianna) merged as PR #64.
 - ops/photos/index.html (new) + nav link in assets/ops-nav.js.
 
 ## Validation
-- .agent/photo-storage-check.mjs: 20/20 PASS (fake Supabase; upload, retake, inactive stop,
-  non photo day, gate, done ids, telegram once, operator backfill, photo-list auth).
-- Browser harness (mocked fetch, Date = 2026-12-18): offline pick keeps photo + message;
-  reopen re-uploads both; 3/3 enables gate; mobile layout checked.
-- Retry note: harness image step failed once. Root cause: context/environment issue (no PIL
-  in python3). Changed approach: generated the test image in the browser with canvas.
-- NOT verified: real Supabase Storage upload in production; iOS/Android share sheet and
-  camera/gallery pickers on real phones.
+- Checks + harness: see Review and Saturday sections below. Harness image step failed once
+  (no PIL; context/environment issue); switched to a canvas image in the browser.
+- NOT verified: real Supabase Storage upload in production; real-phone pickers/share sheet.
 
 ## Review (reviewer subagent, commit 1685686) -> fixed in follow-up commit
 - Verdict fail: (1) submit gate read row photos_count, which overlapping uploads can leave
@@ -45,8 +40,17 @@ Previous task (james-replaces-julianna) merged as PR #64.
 - Low items fixed: messages reflect whether the phone kept the photo; unsent photos kept 14d;
   local photos keyed by driver; retry on 'online'; in-flight guard; fixed production host
   for the Telegram link; JPEG only; bucket forced private; null signed URLs filtered.
-- Rechecked: 20/20 checks, npm 217/217, browser harness Friday-offline -> Saturday upload.
 - Code scanning alerts: not checked (GitHub MCP unavailable).
+
+## Saturday block (user report 2026-12-21, screenshot from 12-19)
+- "Need 9 more box photos" on Saturday: server gated on the SHEET date (Fri sheet submitted
+  Sat) while the page (PR #63) used the VISIT day, so Saturday had no photo buttons and
+  could not pass. Explains no returns on 12-04 and 12-18 too. Root cause: reasoning error
+  in PR #63 (client moved to visit day, server left on sheet date).
+- Fix: server gates on today in America/New_York; page photo day = today only (reverted my
+  sheet-date fallback); photos saved offline on an earlier photo day upload quietly later.
+- Checks 22/22 (adds Saturday-not-gated and Friday-8:30pm-NY-still-gated); npm 217/217;
+  harness: Friday offline pick -> Saturday no photo UI, submit enabled, photo uploaded.
 
 ## Human next steps
 - Merge the PR, `npm run deploy`, then test one upload on a phone before 2027-01-01.

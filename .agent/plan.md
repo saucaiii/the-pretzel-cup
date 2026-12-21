@@ -23,6 +23,10 @@ Scope: `driver/index.html`, `api/driver/submit.js`, `ops/photos/`, `assets/ops-n
 4. Backfill: no returns exist for 2026-12-04 or 2026-12-18 because the gate blocked every submit.
    Operators must be able to submit those days without photos.
 
+## Update 2026-12-21 (user report: Saturday submits blocked)
+- The photo gate follows the visit day (today in New York), matching the page. Saturday
+  submits of Friday's sheet are never gated. Photos are only asked for on the photo day.
+
 ## Steps
 1. Server (`api/driver/submit.js`):
    - `?action=photo`: upload to private bucket `box-photos` at `<forDate>/<routeKey>/<driverId>/<stopId>.jpg`

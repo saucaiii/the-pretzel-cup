@@ -1,8 +1,9 @@
 // /api/driver/submit — route submit (existing) + box-photo endpoints (new).
 //
 // Dispatch by ?action= :
-//   route (default, POST)   — existing JSON submit; on photo days this also
-//                              enforces that every active stop has a photo and
+//   route (default, POST)   — existing JSON submit; when TODAY (New York) is a
+//                              photo day this also enforces that every active
+//                              stop has a photo taken today and
 //                              posts the /ops/photos link to Telegram once.
 //                              Operators skip the photo gate (backfill path).
 //   photo (POST)            — one box photo for one stop; JSON with base64
@@ -58,6 +59,19 @@ const toIso = d => {
 const parseBody = req => (typeof req.body === 'object' && req.body !== null)
   ? req.body
   : (() => { try { return JSON.parse(req.body || '{}'); } catch { return {}; } })();
+
+// The photo gate follows the driver's VISIT day (today in New York), not the
+// sheet's for_date. Drivers log yesterday's sales, so on a photo Friday they
+// submit Thursday's sheet with Friday's photos, and on Saturday they submit
+// Friday's sheet with no photo requirement. (Until 2026-12-21 the server
+// gated on the sheet date while the page used the visit day, which blocked
+// every Saturday submit with no way to add photos.)
+function nyToday() {
+  const parts = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit' })
+    .formatToParts(new Date());
+  const get = t => parts.find(p => p.type === t).value;
+  return `${get('year')}-${get('month')}-${get('day')}`;
+}
 
 // ─── box-photo storage (Supabase Storage) ──────────────────────────
 const PHOTO_BUCKET = 'box-photos';
@@ -218,8 +232,10 @@ async function handleRouteSubmit(req, res) {
     // Driver must have uploaded one photo per active stop on the route
     // via ?action=photo before this submit can land.
     // Operators skip it: they backfill days a driver could not submit.
+    const photoDate = nyToday();
+    const photoGate = isPhotoDay(photoDate) && sess.role !== 'operator';
     let photoRowId = null, photoCount = 0, stopsTotal = 0;
-    if (isPhotoDay(targetDate) && sess.role !== 'operator') {
+    if (photoGate) {
       const { data: activeStops, error: as } = await sb
         .from('stops').select('id').eq('route_key', routeKey).eq('active', true);
       if (as) throw as;
@@ -227,13 +243,13 @@ async function handleRouteSubmit(req, res) {
       const { data: photoRow } = await sb
         .from('route_photo_submissions')
         .select('id,photos_count,telegram_message_id,drive_folder_link,drive_folder_id')
-        .eq('for_date', targetDate).eq('route_key', routeKey).eq('driver_id', sess.sub)
+        .eq('for_date', photoDate).eq('route_key', routeKey).eq('driver_id', sess.sub)
         .maybeSingle();
       photoRowId = photoRow ? photoRow.id : null;
       // Count what is stored right now, against today's active stops. The
       // row's photos_count can lag when two uploads overlap.
       photoCount = photoRow
-        ? (await storedStopIds(sb, targetDate, routeKey, sess.sub, activeStops.map(r => r.id))).length
+        ? (await storedStopIds(sb, photoDate, routeKey, sess.sub, activeStops.map(r => r.id))).length
         : 0;
       if (photoRow && photoRow.photos_count !== photoCount) {
         await sb.from('route_photo_submissions')
@@ -291,16 +307,16 @@ async function handleRouteSubmit(req, res) {
 
     // ─── Telegram post for box photos (exactly once per row) ────
     let telegram_posted = false, telegram_error = null;
-    if (isPhotoDay(targetDate) && photoRowId) {
+    if (photoGate && photoRowId) {
       try {
         const { data: fresh } = await sb.from('route_photo_submissions')
           .select('telegram_message_id,drive_folder_link').eq('id', photoRowId).maybeSingle();
         if (fresh && !fresh.telegram_message_id) {
           const routeRow = await sb.from('routes').select('label').eq('key', routeKey).maybeSingle();
           const routeLabel = (routeRow.data && routeRow.data.label) || routeKey;
-          const d = new Date(targetDate + 'T12:00:00');
+          const d = new Date(photoDate + 'T12:00:00');
           const weekday = WEEKDAY[d.getDay()];
-          const text = `📸 Bi-weekly box photos · ${routeLabel} · ${sess.name}\n${weekday}, ${targetDate}\n${photoCount} box${photoCount === 1 ? '' : 'es'} documented.\n\n${fresh.drive_folder_link}`;
+          const text = `📸 Bi-weekly box photos · ${routeLabel} · ${sess.name}\n${weekday}, ${photoDate}\n${photoCount} box${photoCount === 1 ? '' : 'es'} documented.\n\n${fresh.drive_folder_link}`;
           const { tgCall } = require('../_lib/telegram');
           const chat_id = process.env.TELEGRAM_CHAT_ID;
           if (!chat_id) throw new Error('TELEGRAM_CHAT_ID not set');
@@ -312,7 +328,7 @@ async function handleRouteSubmit(req, res) {
 
           // Companion sheet row (best-effort).
           await appendBoxPhotoSheetRow({
-            forDate: targetDate,
+            forDate: photoDate,
             weekday, routeKey, routeLabel,
             driverName: sess.name,
             photosCount: photoCount,
@@ -337,7 +353,7 @@ async function handleRouteSubmit(req, res) {
       sheet_pushed,
       sheet_error,
       sheet_tabs,
-      photo_day: isPhotoDay(targetDate),
+      photo_day: photoGate,
       photos_count: photoCount,
       stops_total: stopsTotal,
       telegram_posted,

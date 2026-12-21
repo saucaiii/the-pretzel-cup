@@ -566,6 +566,12 @@ const PhotoDay = (() => {
           return (all || []).filter(r => r.driver === me() && r.forDate === forDate && r.routeKey === routeKey);
         } catch (e) { return []; }
       },
+      async listPending() {
+        try {
+          const all = await tx('readonly', st => st.getAll());
+          return (all || []).filter(r => r.driver === me() && !r.uploaded);
+        } catch (e) { return []; }
+      },
       async prune() {
         try {
           const cutoff = Date.now() - KEEP_DAYS * 86400000;
@@ -593,15 +599,12 @@ const PhotoDay = (() => {
   }
 
   async function onRouteLoaded() {
-    // Photos belong to the photo day: today if today is one, otherwise the
-    // sheet being entered (drivers log Friday's route on Saturday), so a
-    // driver can still add Friday's photos from the gallery the next day.
-    const today = todayIso();
-    const sheetDate = _plan && _plan.for_date;
-    const forDate = isPhotoDay(today) ? today : (isPhotoDay(sheetDate) ? sheetDate : today);
+    // Photos are required only on the visit day itself (today is a photo
+    // day). The server gates on the same rule, so a Saturday submit of
+    // Friday's sheet is never blocked.
+    const forDate = todayIso();
     const routeKey = _plan && _plan.route && _plan.route.key;
     state.active = isPhotoDay(forDate);
-    state.isToday = forDate === today;
     state.forDate = forDate;
     state.routeKey = routeKey;
     state.stopsTotal = (_plan && _plan.stops || []).length;
@@ -610,6 +613,7 @@ const PhotoDay = (() => {
     state.folderLink = null;
     state.telegramPosted = false;
     LocalPhotos.prune();
+    resendOlder();  // photos from an earlier photo day still on this phone
     if (!state.active) {
       removeBanner();
       setSubmitEnabled();
@@ -634,6 +638,7 @@ const PhotoDay = (() => {
   // Signal came back: send anything still waiting.
   window.addEventListener('online', () => {
     if (state.active && state.forDate && state.routeKey) restoreLocal(state.forDate, state.routeKey);
+    resendOlder();
   });
 
   async function restoreLocal(forDate, routeKey) {
@@ -663,9 +668,7 @@ const PhotoDay = (() => {
       <span>${complete ? '✓' : '📸'}</span>
       <span>${complete
         ? `<b>Box photos ready</b> — all ${total} boxes documented`
-        : state.isToday
-          ? `<b>Bi-weekly box day</b> — photograph every box before submitting`
-          : `<b>${esc(fmtDayLong(state.forDate))} box photos</b> — add one per box (Gallery works) before submitting`}</span>
+        : `<b>Bi-weekly box day</b> — photograph every box before submitting`}</span>
       <span class="count">${have} / ${total}</span>
     </div>`;
     const head = document.getElementById('route-head');
@@ -771,6 +774,42 @@ const PhotoDay = (() => {
   }
 
   const inflight = new Set();
+  async function sendPhoto(forDate, routeKey, stopId, blob) {
+    const b64 = await blobToBase64(blob);
+    const r = await fetch('/api/driver/submit?action=photo', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'same-origin',
+      body: JSON.stringify({ forDate, routeKey, stopId, file: b64, mimeType: 'image/jpeg' }),
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      const err = new Error(j && j.hint ? `${j.error || 'upload failed'}: ${j.hint}` : (j && j.error) || `upload failed (${r.status})`);
+      err.status = r.status;
+      throw err;
+    }
+    return j;
+  }
+
+  // Quietly send photos saved on this phone for an earlier photo day (for
+  // example taken with no signal on Friday). They are kept as a record; they
+  // do not gate anything today.
+  async function resendOlder() {
+    const recs = await LocalPhotos.listPending();
+    for (const rec of recs) {
+      if (rec.forDate === state.forDate && rec.routeKey === state.routeKey) continue;  // handled on screen
+      if (inflight.has(rec.key)) continue;
+      inflight.add(rec.key);
+      try {
+        await sendPhoto(rec.forDate, rec.routeKey, rec.stopId, rec.blob);
+        await LocalPhotos.markUploaded(rec.key);
+      } catch (e) {
+        // 4xx means the server will never take it (stop removed, not a photo day): stop retrying.
+        if (e && e.status >= 400 && e.status < 500 && e.status !== 401) await LocalPhotos.markUploaded(rec.key);
+      } finally { inflight.delete(rec.key); }
+    }
+  }
+
   async function uploadBlob(stopId, rowEl, blob, localKey) {
     if (inflight.has(localKey)) return;
     inflight.add(localKey);
@@ -781,24 +820,7 @@ const PhotoDay = (() => {
     if (lbl) lbl.textContent = 'Uploading…';
     errE.textContent = '';
     try {
-      const b64 = await blobToBase64(blob);
-      const r = await fetch('/api/driver/submit?action=photo', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'same-origin',
-        body: JSON.stringify({
-          forDate:  state.forDate,
-          routeKey: state.routeKey,
-          stopId,
-          file: b64,
-          mimeType: 'image/jpeg',
-        }),
-      });
-      const j = await r.json().catch(() => ({}));
-      if (!r.ok) {
-        const msg = j && j.hint ? `${j.error || 'upload failed'}: ${j.hint}` : (j && j.error) || `upload failed (${r.status})`;
-        throw new Error(msg);
-      }
+      const j = await sendPhoto(state.forDate, state.routeKey, stopId, blob);
       state.photosCount = j.photos_count;
       state.stopsTotal  = j.stops_total;
       state.folderLink  = j.folder_link || state.folderLink;
@@ -860,7 +882,7 @@ const PhotoDay = (() => {
   }
 
   function maybeShowReminder() {
-    if (!state.active || !state.isToday) return;
+    if (!state.active) return;
     const key = `ppf_photo_ack:${state.forDate}:${state.routeKey}`;
     try { if (localStorage.getItem(key) === '1') return; } catch (e) {}
     const dlg = document.getElementById('photo-dlg');
