@@ -1,20 +1,14 @@
 # Working memory (short-term). Keep under 60 lines.
 Branch: agent/driver-photo-storage
 Task: driver-photo-storage (box photos never saved; gallery picker; keep photos on phone)
-Status: Drive copy implemented; reviewer pass pending; draft PR next. Nothing deployed or applied by the agent.
+Status: Drive copy implemented, reviewed (fail), all findings fixed; draft PR next. Nothing deployed or applied by the agent.
 Started: 2026-12-21. Risk: MEDIUM (no high-risk paths; api/_lib/drive.js left in place, unused).
 Previous task (james-replaces-julianna) merged as PR #64.
 
 ## Diagnosis (evidence)
-- route_photo_submissions had 0 rows ever: no photo has ever saved (12-04, 12-18).
-- Driver screenshot (12-18): "drive upload failed: GOOGLE_DRIVE_PARENT_ID may be wrong or not
-  shared with the service account" (Drive 404).
-- Drive folder "Bi-weekly Box Photos": only owner + "anyone with link: editor"; service account
-  not on it; no route/date subfolders ever created.
-- Even if shared, service accounts cannot own uploaded files in a personal Drive (no quota).
-- returns: no rows for 2026-12-04 or 2026-12-18. The photo gate blocked every submit.
-- Vercel Hobby keeps runtime logs 1 hour, so Friday's server errors are gone.
-- Earlier "fixes" (PR #60, #63) only changed the photo-day date; upload path never tested.
+- 0 rows ever in route_photo_submissions; driver screenshot: "drive upload failed:
+  GOOGLE_DRIVE_PARENT_ID may be wrong or not shared" (service account not on the folder, and
+  service accounts cannot own files in a personal Drive). No returns for 12-04 / 12-18.
 
 ## Progress
 - 1685686/34a024e/1cebaa2: Supabase Storage upload, gallery picker, photos kept on the phone,
@@ -31,16 +25,8 @@ Previous task (james-replaces-julianna) merged as PR #64.
   (no PIL; context/environment issue); switched to a canvas image in the browser.
 - NOT verified: real Supabase Storage upload in production; real-phone pickers/share sheet.
 
-## Review (reviewer subagent, commit 1685686) -> fixed in follow-up commit
-- Verdict fail: (1) submit gate read row photos_count, which overlapping uploads can leave
-  stale -> gate now recounts stored files vs active stops and repairs the row (root cause:
-  reasoning error). (2) pending photos only re-sent on the photo day itself; drivers submit
-  Friday on Saturday -> photo date = today if photo day, else the sheet date if photo day;
-  re-sends use that date (reasoning error). (3) IndexedDB tx lacked onabort -> added.
-- Low items fixed: messages reflect whether the phone kept the photo; unsent photos kept 14d;
-  local photos keyed by driver; retry on 'online'; in-flight guard; fixed production host
-  for the Telegram link; JPEG only; bucket forced private; null signed URLs filtered.
-- Code scanning alerts: not checked (GitHub MCP unavailable).
+## Review 1 (1685686): fail -> fixed in 34a024e (stale gate count; offline photos not
+  re-sent next day; IndexedDB onabort; low items). Code scanning not checked.
 
 ## Saturday block (user report 2026-12-21, screenshot from 12-19)
 - "Need 9 more box photos" on Saturday: server gated on the SHEET date (Fri sheet submitted
@@ -52,8 +38,13 @@ Previous task (james-replaces-julianna) merged as PR #64.
 - Checks 22/22 (adds Saturday-not-gated and Friday-8:30pm-NY-still-gated); npm 217/217;
   harness: Friday offline pick -> Saturday no photo UI, submit enabled, photo uploaded.
 
-- Drive part: photo-storage-check 30/30 (fake Drive up/down/expired, sync at submit, ops
-  sync); drive.js vs stubbed googleapis 9/9 (scratch script); ops page harness checked.
+- Drive review (d546e32): FAIL. (1) 2nd+ upload 500: partial upsert vs NOT NULL drive_* cols
+  (confirmed on a temp table in Postgres; reasoning error) -> update when row exists.
+  (2) syncDrive had no hard cap; gaxios retries -> withDeadline on every sync, photo-list in
+  parallel under one cap, retry:false. (3) duplicate folders on races -> oldest by createdTime.
+  Also: drive_full/429/401 kinds, PKCE+state in setup script, runbook fixes.
+- Checks 34/34 (fake DB now enforces NOT NULL; hanging Drive: upload <8.5 s, ops <6.5 s);
+  the old code fails 5 of them. drive.js stub check 9/9; npm 217/217.
   NOT verified: real Google sign-in and a real Drive upload.
 
 ## Human next steps

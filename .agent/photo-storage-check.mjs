@@ -53,6 +53,12 @@ function qb(name) {
       if (op === 'select') return { data: apply(), error: null };
       const list = Array.isArray(payload) ? payload : [payload];
       const out = [];
+      const NOT_NULL = { route_photo_submissions: ['drive_folder_id', 'drive_folder_link', 'for_date', 'route_key', 'driver_id'] };
+      if ((op === 'insert' || op === 'upsert') && NOT_NULL[name]) {
+        for (const p of list) for (const c of NOT_NULL[name]) {
+          if (p[c] === undefined || p[c] === null) return { data: [], error: { code: '23502', message: `null value in column "${c}" violates not-null constraint` } };
+        }
+      }
       for (const p of list) {
         if (op === 'update') { apply().forEach(r => { Object.assign(r, p); out.push(r); }); continue; }
         let hit = op === 'upsert' ? tables[name].find(r => conflict.every(c => r[c] === p[c])) : null;
@@ -62,8 +68,8 @@ function qb(name) {
       }
       return { data: out, error: null };
     },
-    maybeSingle() { const r = api.run(); return Promise.resolve({ data: r.data[0] || null, error: null }); },
-    single() { const r = api.run(); return Promise.resolve({ data: r.data[0], error: r.data[0] ? null : { message: 'no row' } }); },
+    maybeSingle() { const r = api.run(); return Promise.resolve({ data: r.data[0] || null, error: r.error || null }); },
+    single() { const r = api.run(); return Promise.resolve({ data: r.data[0], error: r.error || (r.data[0] ? null : { message: 'no row' }) }); },
     then(res, rej) { return Promise.resolve(api.run()).then(res, rej); },
   };
   return api;
@@ -200,24 +206,24 @@ ok(r.status === 403 || r.status === 401, 'photo-list refused for drivers');
 const drive = require('../api/_lib/drive.js');
 const dfolders = new Map();   // id -> { name, parent, link }
 const dfiles = new Map();     // folderId -> Set(names)
-let driveDown = false;
-const down = () => { if (driveDown) { const e = new Error('invalid_grant'); e.response = { status: 400, data: { error: 'invalid_grant' } }; throw e; } };
+let driveDown = false, driveHang = false;
+const down = async () => { if (driveHang) await new Promise(() => {}); if (driveDown) { const e = new Error('invalid_grant'); e.response = { status: 400, data: { error: 'invalid_grant' } }; throw e; } };
 const findF = (parent, name) => { for (const [id, f] of dfolders) if (f.parent === parent && f.name === name) return { id, webViewLink: f.link }; return null; };
 const mkF = (parent, name) => { const id = 'f' + (dfolders.size + 1); const link = 'https://drive.google.com/drive/folders/' + id; dfolders.set(id, { name, parent, link }); return { id, webViewLink: link }; };
 drive.isConfigured = () => true;
 drive.ensureDayFolder = async ({ routeKey, forDate, driverName }) => {
-  down();
+  await down();
   const r = findF('ROOT', routeKey) || mkF('ROOT', routeKey);
   const n = `${forDate.replace(/-/g, '')} - ${driverName}`;
   return findF(r.id, n) || mkF(r.id, n);
 };
 drive.findDayFolder = async ({ routeKey, forDate, driverName }) => {
-  down();
+  await down();
   const r = findF('ROOT', routeKey); if (!r) return null;
   return findF(r.id, `${forDate.replace(/-/g, '')} - ${driverName}`);
 };
-drive.listFileNames = async (id) => { down(); return new Set(dfiles.get(id) || []); };
-drive.uploadPhoto = async ({ folderId, filename }) => { down(); if (!dfiles.has(folderId)) dfiles.set(folderId, new Set()); dfiles.get(folderId).add(filename); return { created: true }; };
+drive.listFileNames = async (id) => { await down(); return new Set(dfiles.get(id) || []); };
+drive.uploadPhoto = async ({ folderId, filename }) => { await down(); if (!dfiles.has(folderId)) dfiles.set(folderId, new Set()); dfiles.get(folderId).add(filename); return { created: true }; };
 
 ok(drive.classifyDriveError(Object.assign(new Error('invalid_grant'), { response: { status: 400, data: { error: 'invalid_grant' } } })).kind === 'auth_expired', 'expired Google sign-in is named as such');
 
@@ -256,6 +262,26 @@ r = await call({ method: 'POST', query: { action: 'drive-sync' }, body: { date: 
 ok(r.status === 200 && r.json.results.length === 2 && r.json.results.every(x => x.copied === x.total), 'drive-sync: every stored photo now in Drive');
 r = await call({ method: 'POST', query: { action: 'drive-sync' }, body: { date: JAN1 } });
 ok(r.status === 403 || r.status === 401, 'drive-sync refused for drivers');
+
+// f. second upload for a row that exists must not hit NOT NULL (reviewer finding 1)
+driveDown = false;
+const FEB = '2027-01-15';
+setClock('2027-01-15T20:00:00Z');
+r = await call({ method: 'POST', query: { action: 'photo' }, body: { forDate: FEB, routeKey: 'TST', stopId: 's1', file: jpeg } });
+const r2 = await call({ method: 'POST', query: { action: 'photo' }, body: { forDate: FEB, routeKey: 'TST', stopId: 's2', file: jpeg } });
+ok(r.status === 200 && r2.status === 200 && r2.json.photos_count === 2, '2nd photo on an existing row saves (no NOT NULL failure)');
+
+// g. a hanging Google never holds up the driver or the ops page beyond the caps
+driveHang = true;
+let t0 = RealDate.now();
+r = await call({ method: 'POST', query: { action: 'photo' }, body: { forDate: FEB, routeKey: 'TST', stopId: 's1', file: jpeg } });
+const upMs = RealDate.now() - t0;
+ok(r.status === 200 && r.json.drive.ok === false && upMs < 8500, `hanging Drive: upload still 200 in ${upMs} ms (cap 7 s)`);
+t0 = RealDate.now();
+r = await call({ query: { action: 'photo-list', date: FEB }, who: OPER, role: 'operator' });
+const listMs = RealDate.now() - t0;
+ok(r.status === 200 && r.json.groups.length === 1 && r.json.groups[0].drive.error.kind === 'timeout' && listMs < 6500, `hanging Drive: /ops/photos loads in ${listMs} ms and says timeout`);
+driveHang = false;
 
 console.log(fails ? `\n${fails} FAILED` : '\nALL PASS');
 process.exit(fails ? 1 : 0);

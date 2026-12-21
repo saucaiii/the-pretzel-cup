@@ -13,13 +13,16 @@
 //   GOOGLE_OAUTH_CLIENT_ID, GOOGLE_OAUTH_CLIENT_SECRET   (OAuth client of type "Desktop app")
 //
 // Usage:
-//   GOOGLE_OAUTH_CLIENT_ID=... GOOGLE_OAUTH_CLIENT_SECRET=... node scripts/setup/google-drive-auth.mjs
+//   read -s GOOGLE_OAUTH_CLIENT_SECRET   (paste, press Enter; nothing is shown or saved in history)
+//   export GOOGLE_OAUTH_CLIENT_ID=... GOOGLE_OAUTH_CLIENT_SECRET
+//   node scripts/setup/google-drive-auth.mjs
 //
 // The refresh token is a password for the app's Drive access. It is printed
 // once to this terminal and written nowhere. Paste it into Vercel, then clear
 // the terminal. Full steps: docs/runbooks/google-drive-photos.md
 
 import http from 'node:http';
+import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 
@@ -48,16 +51,22 @@ await new Promise(r => server.listen(0, '127.0.0.1', r));
 const redirectUri = `http://127.0.0.1:${server.address().port}`;
 const oauth = new google.auth.OAuth2(clientId, clientSecret, redirectUri);
 
+// PKCE + state, as Google recommends for installed apps.
+const { codeVerifier, codeChallenge } = await oauth.generateCodeVerifierAsync();
+const state = crypto.randomBytes(16).toString('hex');
 const authUrl = oauth.generateAuthUrl({
   access_type: 'offline',
   prompt: 'consent',          // always return a refresh token
   scope: [SCOPE],
+  state,
+  code_challenge_method: 'S256',
+  code_challenge: codeChallenge,
 });
 
 console.log('\nSign in as the Google account that should OWN the box photos.');
 console.log('If the browser does not open, paste this link into it:\n');
 console.log(authUrl + '\n');
-console.log('Google may warn that the app is unverified: choose Advanced, then continue.\n');
+console.log('If Google warns that the app is unverified: choose Advanced, then continue.\n');
 openBrowser(authUrl);
 
 const code = await new Promise((resolve, reject) => {
@@ -67,6 +76,7 @@ const code = await new Promise((resolve, reject) => {
     const c = u.searchParams.get('code');
     const err = u.searchParams.get('error');
     if (!c && !err) { res.writeHead(404); res.end(); return; }
+    if (u.searchParams.get('state') !== state) { res.writeHead(400); res.end('state mismatch'); return; }
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     res.end(c ? '<h2>Done. You can close this tab and go back to the terminal.</h2>'
               : `<h2>Google said: ${String(err).replace(/[<>&]/g, '')}</h2>`);
@@ -75,7 +85,7 @@ const code = await new Promise((resolve, reject) => {
   });
 }).finally(() => server.close());
 
-const { tokens } = await oauth.getToken(code);
+const { tokens } = await oauth.getToken({ code, codeVerifier });
 if (!tokens.refresh_token) {
   console.error('Google did not return a refresh token. Remove the app at');
   console.error('https://myaccount.google.com/permissions and run this script again.');

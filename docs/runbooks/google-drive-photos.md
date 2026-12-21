@@ -21,8 +21,7 @@ Use the same Google Cloud project that holds the sales-sheet key (any project yo
    **Publish app** so it says **In production**.
    - Do not skip this. While it says "Testing", Google ends the sign-in after 7 days and the
      Drive copy stops.
-   - Google will not ask for verification for `drive.file`. You may see an "unverified app"
-     warning when you sign in; that is expected for your own app.
+   - `drive.file` is a non-sensitive scope, so Google does not ask you to verify the app.
 
 ## 2. Create the sign-in client
 
@@ -38,11 +37,22 @@ Use the same Google Cloud project that holds the sales-sheet key (any project yo
 In a terminal in this repo (on `main` after the PR is merged, or on the PR branch):
 
 ```bash
-GOOGLE_OAUTH_CLIENT_ID='paste-id' GOOGLE_OAUTH_CLIENT_SECRET='paste-secret' node scripts/setup/google-drive-auth.mjs
+read -s GOOGLE_OAUTH_CLIENT_SECRET
+```
+
+Paste the client secret and press Enter (nothing is shown, and it stays out of your shell
+history). Then, with your client ID in place of `paste-id`:
+
+```bash
+export GOOGLE_OAUTH_CLIENT_ID='paste-id' GOOGLE_OAUTH_CLIENT_SECRET
+```
+
+```bash
+node scripts/setup/google-drive-auth.mjs
 ```
 
 1. A browser opens. Sign in as the account that should own the photos.
-2. If Google says the app is unverified: **Advanced → Go to PPF Box Photos (unsafe)**. It is
+2. If Google shows an "unverified app" screen: **Advanced → Go to PPF Box Photos**. It is
    your own app; it can only see files it creates.
 3. Allow access. The tab says "Done".
 4. The terminal prints two lines. Add both to Vercel (Production):
@@ -76,7 +86,8 @@ Drivers are never blocked. You will see it in two places:
 
 | Reason shown | Fix |
 | --- | --- |
-| Google sign-in expired or was revoked | Make sure the app is **In production** (step 1.3), re-run step 3, replace `GOOGLE_DRIVE_REFRESH_TOKEN` in Vercel, redeploy. Changing your Google password or removing the app at https://myaccount.google.com/permissions also ends the sign-in. |
+| Google sign-in expired or was revoked | Make sure the app is **In production** (step 1.3), re-run step 3, replace `GOOGLE_DRIVE_REFRESH_TOKEN` in Vercel, redeploy. Removing the app at https://myaccount.google.com/permissions, or 6 months without any use, also ends the sign-in. |
+| Google Drive is full | Free up space in that Google account or add storage, then press **Copy missing to Drive**. |
 | GOOGLE_DRIVE_PHOTOS_FOLDER_ID is missing, trashed, or was not made by the app | Restore "PPF Box Photos" from Drive's trash, or re-run step 3 (it makes a new folder) and update the folder ID in Vercel. |
 | Google Drive did not answer in time / rate limiting | Nothing to fix. Press **Copy missing to Drive** on /ops/photos later. |
 | Google Drive copy is not set up yet | Steps 1–4 have not been done, or a variable is missing in Vercel Production. |

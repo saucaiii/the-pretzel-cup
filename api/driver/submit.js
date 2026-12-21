@@ -122,9 +122,15 @@ async function storedStopIds(sb, forDate, routeKey, driverId, activeIds) {
 // ─── Google Drive copy (best effort, never blocks a driver) ──────────
 const DRIVE_UPLOAD_BUDGET_MS = 7000;
 const DRIVE_SYNC_BUDGET_MS = 8000;
-const withDeadline = (p, ms) => Promise.race([
-  p, new Promise((_, rej) => setTimeout(() => rej(Object.assign(new Error('Google Drive did not answer in time'), { kind: 'timeout' })), ms)),
-]);
+const DRIVE_STATUS_BUDGET_MS = 4000;   // read-only status for /ops/photos
+// Note: on timeout the Drive call is abandoned, not cancelled. That is fine:
+// the photo is already safe in Supabase and the copy is idempotent.
+const withDeadline = (p, ms) => {
+  let t;
+  return Promise.race([
+    p, new Promise((_, rej) => { t = setTimeout(() => rej(Object.assign(new Error('Google Drive did not answer in time'), { kind: 'timeout' })), ms); }),
+  ]).finally(() => clearTimeout(t));
+};
 
 async function driverNameOf(sb, driverId, fallback) {
   const { data } = await sb.from('people').select('name').eq('id', driverId).maybeSingle();
@@ -159,9 +165,21 @@ async function copyOneToDrive(sb, { forDate, routeKey, driverId, stop, buffer })
 
 // Copy every stored photo that is not in Drive yet, within a time budget.
 // create=false only reports (never creates folders or files).
-async function syncDrive(sb, { forDate, routeKey, driverId, budgetMs, create = true }) {
+// Hard wall-clock cap around syncDriveInner: a hanging Google never holds
+// up a route submit or the ops page.
+async function syncDrive(sb, args) {
   const drive = require('../_lib/drive');
   if (!drive.isConfigured()) return { configured: false };
+  const capMs = (args.budgetMs || DRIVE_STATUS_BUDGET_MS) + 1500;
+  try {
+    return await withDeadline(syncDriveInner(sb, args), capMs);
+  } catch (e) {
+    return { configured: true, folder_link: null, copied: 0, total: null, error: { kind: 'timeout', hint: 'Google Drive did not answer in time' } };
+  }
+}
+
+async function syncDriveInner(sb, { forDate, routeKey, driverId, budgetMs, create = true }) {
+  const drive = require('../_lib/drive');
   const started = Date.now();
   try {
     const { data: stops, error: se } = await sb.from('stops').select('id,name,stop_order,active').eq('route_key', routeKey);
@@ -523,14 +541,27 @@ async function handlePhotoUpload(req, res) {
     const doneIds = await storedStopIds(sb, forDate, routeKey, sess.sub, activeIds);
     const link = opsPhotosLink(forDate, routeKey);
 
+    // Update when the row exists (keeps its Drive folder); otherwise insert a
+    // full row. A partial upsert would fail: Postgres checks NOT NULL on the
+    // proposed row before it looks for the conflict.
     const { data: prior } = await sb.from('route_photo_submissions')
       .select('id').eq('for_date', forDate).eq('route_key', routeKey).eq('driver_id', sess.sub).maybeSingle();
-    const rowFields = { photos_count: doneIds.length, updated_at: new Date().toISOString() };
-    if (!prior) Object.assign(rowFields, { drive_folder_id: '', drive_folder_link: link });
-    let { data: photoRow, error: pe } = await sb.from('route_photo_submissions')
-      .upsert({ for_date: forDate, route_key: routeKey, driver_id: sess.sub, ...rowFields },
-              { onConflict: 'for_date,route_key,driver_id' })
-      .select('id,photos_count,drive_folder_link').single();
+    const now = new Date().toISOString();
+    let photoRow, pe;
+    if (prior) {
+      ({ data: photoRow, error: pe } = await sb.from('route_photo_submissions')
+        .update({ photos_count: doneIds.length, updated_at: now })
+        .eq('id', prior.id)
+        .select('id,photos_count,drive_folder_link').single());
+    } else {
+      ({ data: photoRow, error: pe } = await sb.from('route_photo_submissions')
+        .upsert({
+          for_date: forDate, route_key: routeKey, driver_id: sess.sub,
+          drive_folder_id: '', drive_folder_link: link,
+          photos_count: doneIds.length, updated_at: now,
+        }, { onConflict: 'for_date,route_key,driver_id' })
+        .select('id,photos_count,drive_folder_link').single());
+    }
     if (pe) throw pe;
 
     // Copy to Google Drive. The photo is already saved, so a Drive problem is
@@ -631,8 +662,11 @@ async function handlePhotoList(req, res) {
     const labelOf = Object.fromEntries((routes || []).map(r => [r.key, r.label]));
     const stopOf  = Object.fromEntries((stops || []).map(s => [s.id, s]));
 
+    // Drive status for every group at once, under one cap (see syncDrive).
+    const driveStatus = await Promise.all((subs || []).map(sub =>
+      syncDrive(sb, { forDate, routeKey: sub.route_key, driverId: sub.driver_id, create: false, budgetMs: DRIVE_STATUS_BUDGET_MS })));
     const groups = [];
-    for (const sub of subs || []) {
+    for (const [gi, sub] of (subs || []).entries()) {
       const prefix = photoPrefix(forDate, sub.route_key, sub.driver_id);
       const { data: files, error: le } = await sb.storage.from(PHOTO_BUCKET).list(prefix, { limit: 1000 });
       if (le && !/not found/i.test(le.message || '')) throw le;
@@ -648,7 +682,7 @@ async function handlePhotoList(req, res) {
         const st = stopOf[stopId] || {};
         return { stop_id: stopId, stop_name: st.name || stopId, town: st.town || '', stop_order: st.stop_order || 0, url: u.signedUrl };
       }).sort((a, b) => a.stop_order - b.stop_order);
-      const drive = await syncDrive(sb, { forDate, routeKey: sub.route_key, driverId: sub.driver_id, create: false });
+      const drive = driveStatus[gi];
       groups.push({
         drive,
         route_key: sub.route_key,
