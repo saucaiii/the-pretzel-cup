@@ -1,6 +1,12 @@
-// Smoke test for the Supabase Storage box-photo flow in api/driver/submit.js.
-// Uses an in-memory fake Supabase client (tables + storage). No network.
-// Run: node .agent/photo-storage-check.mjs
+// Box photos: storage, visit-day gate, Drive copy, live system check and
+// rehearsal. api/driver/submit.js against an in-memory fake Supabase (it
+// enforces NOT NULL like Postgres) and a fake Google Drive (can fail or hang).
+// No network. The live system check is run for real from /ops/photos.
+//
+// Run: node --test tests/box-photos.test.mjs   (about 13 s: two cases wait
+// out the hanging-Drive time caps on purpose)
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
 import { createRequire } from 'module';
 const require = createRequire(import.meta.url);
 process.env.APP_JWT_SECRET = 'test-secret-only-for-local-smoke-0123456789';
@@ -47,10 +53,12 @@ function qb(name) {
     order() { return api; },
     gte() { return api; }, lte() { return api; },
     update(p) { op = 'update'; payload = p; return api; },
+    delete() { op = 'delete'; return api; },
     insert(p) { op = 'insert'; payload = p; return api; },
     upsert(p, o) { op = 'upsert'; payload = p; conflict = (o && o.onConflict || 'id').split(','); return api; },
     run() {
       if (op === 'select') return { data: apply(), error: null };
+      if (op === 'delete') { const gone = apply(); tables[name] = tables[name].filter(r => !gone.includes(r)); return { data: gone, error: null }; }
       const list = Array.isArray(payload) ? payload : [payload];
       const out = [];
       const NOT_NULL = { route_photo_submissions: ['drive_folder_id', 'drive_folder_link', 'for_date', 'route_key', 'driver_id'] };
@@ -77,7 +85,7 @@ function qb(name) {
 const fake = {
   from: qb,
   storage: {
-    async getBucket(id) { return bucket === id ? { data: { id }, error: null } : { data: null, error: { message: 'Bucket not found' } }; },
+    async getBucket(id) { return bucket === id ? { data: { id, public: false }, error: null } : { data: null, error: { message: 'Bucket not found' } }; },
     async createBucket(id, opts) { if (opts.public !== false) throw new Error('bucket must be private'); bucket = id; return { data: { name: id }, error: null }; },
     from(b) {
       return {
@@ -94,6 +102,8 @@ const fake = {
           if (!files.has(path)) return { data: null, error: { message: 'Object not found' } };
           return { data: new Blob([files.get(path)]), error: null };
         },
+        async remove(paths) { paths.forEach(p => files.delete(p)); return { data: paths, error: null }; },
+        async createSignedUrl(path) { return { data: { signedUrl: 'https://signed.example.com/' + path }, error: null }; },
         async createSignedUrls(paths) { return { data: paths.map(p => ({ path: p, signedUrl: 'https://signed.example.com/' + p })), error: null }; },
       };
     },
@@ -103,7 +113,17 @@ auth.__setSupabaseForTests(fake);
 
 // Telegram stub
 const tg = require('../api/_lib/telegram.js');
-tg.tgCall = async (m, body) => { tgSent.push(body.text); return { message_id: 42 }; };
+tg.tgCall = async (m, body) => { if (m === 'getMe') return { username: 'ppf_test_bot' }; tgSent.push(body.text); return { message_id: 42 }; };
+// Signed-URL downloads in the live system check
+const realFetch = globalThis.fetch;
+globalThis.fetch = async (url, o) => {
+  const u = String(url);
+  if (u.startsWith('https://signed.example.com/')) {
+    const b = files.get(u.slice('https://signed.example.com/'.length));
+    return b ? new Response(b) : new Response('missing', { status: 404 });
+  }
+  return realFetch(url, o);
+};
 // Sheet stub
 const sheet = require('../api/_lib/sheet.js');
 sheet.appendRouteRow = async () => ({ ok: true });
@@ -120,8 +140,8 @@ async function call({ method = 'GET', query = {}, body, who = DRIVER, role = 'dr
   return { status, json };
 }
 
-let fails = 0;
-const ok = (cond, msg) => { console.log((cond ? 'PASS ' : 'FAIL ') + msg); if (!cond) fails++; };
+const results = [];
+const ok = (cond, msg) => { results.push([!!cond, msg]); };
 const jpeg = Buffer.alloc(4096, 7).toString('base64');
 const FRI = '2026-12-18';
 const THU = '2026-12-17';
@@ -283,5 +303,45 @@ const listMs = RealDate.now() - t0;
 ok(r.status === 200 && r.json.groups.length === 1 && r.json.groups[0].drive.error.kind === 'timeout' && listMs < 6500, `hanging Drive: /ops/photos loads in ${listMs} ms and says timeout`);
 driveHang = false;
 
-console.log(fails ? `\n${fails} FAILED` : '\nALL PASS');
-process.exit(fails ? 1 : 0);
+// h. live system check: everything up
+process.env.TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN || 'test';
+driveDown = false; driveHang = false;
+r = await call({ method: 'POST', query: { action: 'photo-selftest' }, body: {}, who: OPER, role: 'operator' });
+const st = id => r.json.steps.find(x => x.id === id);
+ok(r.status === 200 && r.json.ok === true && r.json.steps.every(x => x.status === 'pass'), 'system check: all steps pass when everything is up');
+ok(st('signed').detail === 'same bytes came back' && !files.has('_selftest/check.jpg'), 'system check: test photo round-trips by link and is deleted');
+ok(/@ppf_test_bot/.test(st('telegram').detail) && tgSent.length === 2, 'system check: Telegram checked with getMe, no message sent');
+ok(/next photo day 2027-01-29|IS a photo day/.test(st('dates').detail), 'system check: reports today and the next photo day (New York)');
+
+// i. system check with Drive sign-in broken: names the problem, skips what depends on it
+driveDown = true;
+r = await call({ method: 'POST', query: { action: 'photo-selftest' }, body: {}, who: OPER, role: 'operator' });
+ok(r.json.ok === false && st('drive-signin').status === 'fail' && /re-run scripts\/setup\/google-drive-auth/.test(st('drive-signin').detail)
+   && st('drive-upload').status === 'skipped' && st('upload').status === 'pass', 'system check: expired Google sign-in is named, Drive upload skipped, storage still checked');
+driveDown = false;
+
+// j. system check with Drive not set up: lists the missing setting names
+const realIsConfigured = drive.isConfigured;
+drive.isConfigured = () => false;
+const saved = process.env.GOOGLE_DRIVE_REFRESH_TOKEN; delete process.env.GOOGLE_DRIVE_REFRESH_TOKEN;
+r = await call({ method: 'POST', query: { action: 'photo-selftest' }, body: {}, who: OPER, role: 'operator' });
+ok(st('drive-config').status === 'fail' && /GOOGLE_DRIVE_REFRESH_TOKEN/.test(st('drive-config').detail) && st('drive-config').fix, 'system check: Drive not set up lists the missing settings and the fix');
+drive.isConfigured = realIsConfigured; if (saved) process.env.GOOGLE_DRIVE_REFRESH_TOKEN = saved;
+r = await call({ method: 'POST', query: { action: 'photo-selftest' }, body: {} });
+ok(r.status === 403 || r.status === 401, 'system check refused for drivers');
+
+// k. rehearsal: drivers cannot use the reserved date; operators can, Drive copy goes to _rehearsal
+const REH = '2099-01-09';
+r = await call({ method: 'POST', query: { action: 'photo' }, body: { forDate: REH, routeKey: 'TST', stopId: 's1', file: jpeg } });
+ok(r.status === 403, 'rehearsal date refused for drivers');
+r = await call({ method: 'POST', query: { action: 'photo' }, body: { forDate: REH, routeKey: 'TST', stopId: 's1', file: jpeg }, who: OPER, role: 'operator' });
+const rehF = findF('ROOT', '_rehearsal') && findF(findF('ROOT', '_rehearsal').id, '20990109 - Test Operator');
+ok(r.status === 200 && r.json.drive.ok && rehF && dfiles.get(rehF.id).has('01-Stop One.jpg'), 'rehearsal upload works and copies to Drive _rehearsal/, not the route folder');
+ok(!findF(findF('ROOT', 'TST').id, '20990109 - Test Operator'), 'rehearsal never touches the real route folder in Drive');
+r = await call({ method: 'POST', query: { action: 'rehearsal-clear' }, body: {}, who: OPER, role: 'operator' });
+ok(r.status === 200 && r.json.removed_photos === 1 && ![...files.keys()].some(k => k.startsWith(REH))
+   && !tables.route_photo_submissions.some(x => x.for_date === REH), 'rehearsal-clear removes rehearsal photos and rows');
+
+test('box photos', async (t) => {
+  for (const [cond, msg] of results) await t.test(msg, () => assert.ok(cond, msg));
+});

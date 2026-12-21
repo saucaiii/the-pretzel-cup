@@ -489,6 +489,12 @@ const money = cents => '$' + (cents / 100).toFixed(2);
 const PhotoDay = (() => {
   const ANCHOR = '2026-12-04';
   const PERIOD = 14;
+  // Rehearsal (operators only): /driver?rehearsal=1 runs the real photo flow
+  // any day against a reserved 2099 photo day. Must match api/driver/submit.js.
+  const REHEARSAL_DATE = '2099-01-09';
+  function isRehearsal() {
+    return !!(_me && _me.role === 'operator' && new URLSearchParams(location.search).get('rehearsal') === '1');
+  }
   function daysBetween(a, b) {
     const [ya,ma,da] = a.split('-').map(Number);
     const [yb,mb,db] = b.split('-').map(Number);
@@ -602,7 +608,7 @@ const PhotoDay = (() => {
     // Photos are required only on the visit day itself (today is a photo
     // day). The server gates on the same rule, so a Saturday submit of
     // Friday's sheet is never blocked.
-    const forDate = todayIso();
+    const forDate = isRehearsal() ? REHEARSAL_DATE : todayIso();
     const routeKey = _plan && _plan.route && _plan.route.key;
     state.active = isPhotoDay(forDate);
     state.forDate = forDate;
@@ -668,7 +674,7 @@ const PhotoDay = (() => {
       <span>${complete ? '✓' : '📸'}</span>
       <span>${complete
         ? `<b>Box photos ready</b> — all ${total} boxes documented`
-        : `<b>Bi-weekly box day</b> — photograph every box before submitting`}</span>
+        : `<b>Bi-weekly box day</b> — photograph every box before submitting`}${isRehearsal() ? ' · <b>REHEARSAL</b>: real uploads, nothing is submitted' : ''}</span>
       <span class="count">${have} / ${total}</span>
     </div>`;
     const head = document.getElementById('route-head');
@@ -902,17 +908,17 @@ const PhotoDay = (() => {
 
   function gateOK() {
     if (!state.active) return true;
-    if (_me && _me.role === 'operator') return true;  // backfill path; server agrees
+    if (_me && _me.role === 'operator' && !isRehearsal()) return true;  // backfill path; server agrees
     return state.photosCount >= state.stopsTotal && state.stopsTotal > 0;
   }
   function missingCount() {
     if (!state.active) return 0;
-    if (_me && _me.role === 'operator') return 0;
+    if (_me && _me.role === 'operator' && !isRehearsal()) return 0;
     return Math.max(0, state.stopsTotal - state.photosCount);
   }
   function describe() { return `${state.photosCount} / ${state.stopsTotal} box photos`; }
 
-  return { onRouteLoaded, gateOK, missingCount, describe, isPhotoDay, state: () => state };
+  return { onRouteLoaded, gateOK, missingCount, describe, isPhotoDay, isRehearsal, state: () => state };
 })();
 
 async function boot() {
@@ -1324,6 +1330,10 @@ function setStatus(msg, kind) {
 }
 
 async function submitRoute() {
+  if (PhotoDay.isRehearsal()) {
+    setStatus('Rehearsal: nothing was submitted. With every photo in, a driver could submit now.', 'ok');
+    return;
+  }
   const entries = collectEntries();
   if (!entries.length) return;
   const btn = $('#submit-btn');

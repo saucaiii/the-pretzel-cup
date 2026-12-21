@@ -33,6 +33,21 @@
 .drive a { color: inherit; }
 .sync-btn { font-family: var(--display); font-size: 11px; letter-spacing: 0.14em; text-transform: uppercase; padding: 7px 12px; border-radius: 999px; border: 1px solid var(--accent); color: var(--accent); background: transparent; cursor: pointer; }
 .sync-btn:disabled { opacity: 0.5; cursor: wait; }
+.check-panel { background: var(--bg-2); border: 1px solid var(--line); border-radius: var(--radius-md); padding: 16px 20px; margin-bottom: 22px; }
+.check-panel h2 { font-family: var(--display); font-size: 14px; letter-spacing: 0.16em; text-transform: uppercase; color: var(--accent); margin: 0 0 6px; }
+.check-panel p { color: var(--ink-2); font-size: 13px; margin: 0 0 12px; line-height: 1.5; }
+.check-panel .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+.check-panel .row a { color: var(--ink-2); font-size: 13px; }
+.checks { list-style: none; padding: 0; margin: 14px 0 0; }
+.checks li { padding: 8px 0; border-top: 1px dashed var(--line); font-size: 14px; color: var(--ink); display: grid; grid-template-columns: 26px 1fr; gap: 4px 6px; }
+.checks .mark { font-weight: 700; }
+.checks .pass .mark { color: #5fd58c; }
+.checks .fail .mark { color: #f47572; }
+.checks .skipped .mark { color: var(--ink-3); }
+.checks .detail { grid-column: 2; color: var(--ink-3); font-size: 12px; }
+.checks .fix { grid-column: 2; color: #f4c25f; font-size: 12px; }
+.check-sum { margin-top: 10px; font-weight: 700; }
+.check-sum.ok { color: #5fd58c; } .check-sum.bad { color: #f47572; }
 .err { color: #f47572; font-size: 14px; }
 </style>
 </head>
@@ -70,6 +85,20 @@
     <div class="page-eyebrow">Bi-weekly box day</div>
     <h1 class="page-title">Box Photos</h1>
     <p class="page-sub">One photo per box, uploaded by the driver from the route page and copied to Google Drive. Links to photos here expire after an hour; reload the page for fresh ones.</p>
+
+    <div class="check-panel">
+      <h2>Pre-flight check</h2>
+      <p>Tests the real photo system with the live settings: photo storage, Google Drive and the Telegram bot. Sends no messages. Run it the day before every photo Friday, and after every deploy.</p>
+      <div class="row">
+        <button type="button" class="sync-btn" id="check-btn">Run system check</button>
+        <a href="/driver?rehearsal=1" target="_blank" rel="noopener">Rehearse on a phone</a>
+        <a href="?date=2099-01-09" id="rehearsal-view">See rehearsal photos</a>
+        <button type="button" class="sync-btn" id="clear-btn">Clear rehearsal photos</button>
+        <span id="clear-msg" class="grp-meta"></span>
+      </div>
+      <ul class="checks" id="checks"></ul>
+      <div class="check-sum" id="check-sum"></div>
+    </div>
 
     <div class="toolbar">
       <label>Day <input type="date" id="day"></label>
@@ -129,6 +158,8 @@ function initApp() {
   day.onchange = () => { syncUrl(); load(); };
   $('#all-routes').onclick = (e) => { e.preventDefault(); _route = ''; syncUrl(); load(); };
   $('#sync-btn').onclick = copyMissing;
+  $('#check-btn').onclick = runCheck;
+  $('#clear-btn').onclick = clearRehearsal;
   load();
 }
 
@@ -136,6 +167,41 @@ function syncUrl() {
   const q = new URLSearchParams({ date: $('#day').value });
   if (_route) q.set('route', _route);
   history.replaceState(null, '', location.pathname + '?' + q);
+}
+
+async function runCheck() {
+  const btn = $('#check-btn'), list = $('#checks'), sum = $('#check-sum');
+  btn.disabled = true; list.innerHTML = ''; sum.className = 'check-sum'; sum.textContent = 'Running… (about 10 seconds)';
+  try {
+    const r = await fetch('/api/driver/submit?action=photo-selftest', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
+    const mark = { pass: '✓', fail: '✗', skipped: '–' };
+    list.innerHTML = j.steps.map(st => `
+      <li class="${esc(st.status)}">
+        <span class="mark">${mark[st.status] || '?'}</span><span>${esc(st.label)}</span>
+        ${st.detail ? `<span class="detail">${esc(st.detail)}${st.ms != null ? ` · ${st.ms} ms` : ''}</span>` : ''}
+        ${st.fix ? `<span class="fix">Fix: ${esc(st.fix)}</span>` : ''}
+      </li>`).join('');
+    sum.className = 'check-sum ' + (j.ok ? 'ok' : 'bad');
+    sum.textContent = j.ok ? 'All checks passed.' : `${j.failed} check${j.failed === 1 ? '' : 's'} failed. Fix before the next photo day.`;
+  } catch (e) {
+    sum.className = 'check-sum bad';
+    sum.textContent = 'Could not run the check: ' + (e.message || e);
+  } finally { btn.disabled = false; }
+}
+
+async function clearRehearsal() {
+  const btn = $('#clear-btn'), msg = $('#clear-msg');
+  btn.disabled = true; msg.textContent = 'Clearing…';
+  try {
+    const r = await fetch('/api/driver/submit?action=rehearsal-clear', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
+    msg.textContent = `Removed ${j.removed_photos} rehearsal photo${j.removed_photos === 1 ? '' : 's'}.`;
+    if ($('#day').value === '2099-01-09') load();
+  } catch (e) { msg.textContent = 'Could not clear: ' + (e.message || e); }
+  finally { btn.disabled = false; }
 }
 
 function driveLine(g) {

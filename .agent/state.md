@@ -47,6 +47,13 @@ Previous task (james-replaces-julianna) merged as PR #64.
   the old code fails 5 of them. drive.js stub check 9/9; npm 217/217.
   NOT verified: real Google sign-in and a real Drive upload.
 
+## Smoke tests (plan rev 3, user: "We cannot afford another mess up")
+- tests/box-photos.test.mjs (45 checks, replaces .agent script) in npm test: 263/263 pass.
+- Live system check: ?action=photo-selftest + /ops/photos panel (storage round-trip, Drive
+  sign-in + upload, Telegram getMe; no messages). Rehearsal: /driver?rehearsal=1 (operators,
+  date 2099-01-09, Drive _rehearsal/, submit off) + rehearsal-clear. Harness-checked. Runbook:
+  box-photos-preflight.md. CI does NOT run npm test yet (ci.yml HIGH, waits for approval).
+
 ## Human next steps
 - Follow docs/runbooks/google-drive-photos.md steps 1-3 (Critical: secrets, human only).
 - Merge the PR, `npm run deploy`, then test one upload on a phone before 2027-01-01.

@@ -16,6 +16,14 @@
 //                              used by /ops/photos.
 //
 //   drive-sync (POST)       — operator only: copy photos missing from Drive.
+//   photo-selftest (POST)   — operator only: live check of storage, Drive and
+//                              Telegram with the real settings (no messages sent).
+//   rehearsal-clear (POST)  — operator only: delete rehearsal photos.
+//
+// Rehearsal: operators can open /driver?rehearsal=1 any day and run the real
+// photo flow against REHEARSAL_DATE (a photo day in 2099 that is never a real
+// one). Only operators may upload for that date; its Drive copies go to the
+// "_rehearsal" folder; route submit is disabled on the page.
 //
 // Photos are saved in Supabase Storage first (drivers never depend on
 // Google), then copied to Google Drive as the folder owner's account (see
@@ -75,6 +83,10 @@ function nyToday() {
   const get = t => parts.find(p => p.type === t).value;
   return `${get('year')}-${get('month')}-${get('day')}`;
 }
+
+const REHEARSAL_DATE = '2099-01-09';
+// Drive top folder for a photo: the route, or "_rehearsal" for rehearsals.
+const driveRouteFolder = (forDate, routeKey) => (forDate === REHEARSAL_DATE ? '_rehearsal' : routeKey);
 
 // ─── box-photo storage (Supabase Storage) ──────────────────────────
 const PHOTO_BUCKET = 'box-photos';
@@ -152,7 +164,7 @@ async function copyOneToDrive(sb, { forDate, routeKey, driverId, stop, buffer })
   try {
     return await withDeadline((async () => {
       const driverName = await driverNameOf(sb, driverId);
-      const folder = await drive.ensureDayFolder({ routeKey, forDate, driverName });
+      const folder = await drive.ensureDayFolder({ routeKey: driveRouteFolder(forDate, routeKey), forDate, driverName });
       await drive.uploadPhoto({ folderId: folder.id, filename: drive.photoFileName(stop), buffer, mimeType: 'image/jpeg' });
       return { ok: true, folder };
     })(), DRIVE_UPLOAD_BUDGET_MS);
@@ -187,9 +199,10 @@ async function syncDriveInner(sb, { forDate, routeKey, driverId, budgetMs, creat
     const byId = Object.fromEntries((stops || []).map(s => [s.id, s]));
     const stored = await storedStopIds(sb, forDate, routeKey, driverId, (stops || []).filter(s => s.active).map(s => s.id));
     const driverName = await driverNameOf(sb, driverId);
+    const dRoute = driveRouteFolder(forDate, routeKey);
     const folder = create
-      ? await drive.ensureDayFolder({ routeKey, forDate, driverName })
-      : await drive.findDayFolder({ routeKey, forDate, driverName });
+      ? await drive.ensureDayFolder({ routeKey: dRoute, forDate, driverName })
+      : await drive.findDayFolder({ routeKey: dRoute, forDate, driverName });
     if (!folder) return { configured: true, folder_link: null, copied: 0, total: stored.length, error: null };
     const have = await drive.listFileNames(folder.id);
     let copied = 0;
@@ -250,11 +263,13 @@ module.exports = async function handler(req, res) {
 
   if (action === 'photo') return handlePhotoUpload(req, res);
   if (action === 'drive-sync') return handleDriveSync(req, res);
+  if (action === 'photo-selftest') return handlePhotoSelftest(req, res);
+  if (action === 'rehearsal-clear') return handleRehearsalClear(req, res);
   return handleRouteSubmit(req, res);
 };
 
 // Expose pure helpers for tests + the HTML (bundled by hand).
-module.exports.__helpers = { isPhotoDay, PHOTO_ANCHOR_ISO, PHOTO_PERIOD_DAYS, PHOTO_BUCKET, photoPrefix };
+module.exports.__helpers = { isPhotoDay, PHOTO_ANCHOR_ISO, PHOTO_PERIOD_DAYS, PHOTO_BUCKET, photoPrefix, REHEARSAL_DATE };
 
 // Raise JSON body size cap so a ~400 KB base64 photo payload fits. The
 // Vercel Node runtime honors this when present; ignored elsewhere.
@@ -496,6 +511,9 @@ async function handlePhotoUpload(req, res) {
   if (!routeKey || !forDate || !stopId || !fileB64) {
     return res.status(400).json({ error: 'routeKey, forDate, stopId, file required' });
   }
+  if (forDate === REHEARSAL_DATE && sess.role !== 'operator') {
+    return res.status(403).json({ error: 'rehearsal is for operators only' });
+  }
   if (!isPhotoDay(forDate)) {
     return res.status(400).json({ error: 'not a photo day', anchor: PHOTO_ANCHOR_ISO, period_days: PHOTO_PERIOD_DAYS });
   }
@@ -727,6 +745,146 @@ async function handleDriveSync(req, res) {
     return res.status(200).json({ ok: true, for_date: forDate, results });
   } catch (err) {
     console.error('drive-sync error:', err && (err.stack || err.message || err));
+    return res.status(500).json({ error: 'server error' });
+  }
+}
+
+// ─── live system check (operators) ───────────────────────────────────
+// Runs the real pipeline with the real settings and reports every step in
+// plain words with the fix. Sends no messages. Leaves at most one test file
+// in Drive (_system-check/, overwritten each run).
+function nextPhotoDay(fromIso) {
+  const [y, m, d] = fromIso.split('-').map(Number);
+  for (let i = 0; i < 15; i++) {
+    const t = new Date(Date.UTC(y, m - 1, d + i));
+    const iso = t.toISOString().slice(0, 10);
+    if (isPhotoDay(iso)) return iso;
+  }
+  return null;
+}
+
+async function handlePhotoSelftest(req, res) {
+  const sess = await requireRole(req, res, ['operator']);
+  if (!sess) return;
+  const steps = [];
+  const failed = new Set();
+  async function step(id, label, needs, fn, fix) {
+    if (needs.some(n => failed.has(n))) { steps.push({ id, label, status: 'skipped', detail: 'skipped: an earlier step failed' }); failed.add(id); return null; }
+    const t0 = Date.now();
+    try {
+      const detail = await withDeadline(Promise.resolve().then(fn), 10000);
+      steps.push({ id, label, status: 'pass', ms: Date.now() - t0, detail: detail || '' });
+      return detail;
+    } catch (e) {
+      failed.add(id);
+      const msg = (e && (e.hint || e.message)) || String(e);
+      steps.push({ id, label, status: 'fail', ms: Date.now() - t0, detail: String(msg).slice(0, 200), fix });
+      return null;
+    }
+  }
+  const sb = supabase();
+  const drive = require('../_lib/drive');
+  const testBytes = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.from('ppf-selftest-' + Date.now()), Buffer.alloc(2048, 0x20), Buffer.from([0xff, 0xd9])]);
+  const testPath = '_selftest/check.jpg';
+
+  await step('dates', 'Photo days (server, New York time)', [], () => {
+    const today = nyToday();
+    return isPhotoDay(today) ? `today ${today} IS a photo day` : `today ${today}; next photo day ${nextPhotoDay(today)}`;
+  });
+  await step('bucket', 'Photo storage exists and is private', [], async () => {
+    await ensurePhotoBucket(sb);
+    const { data, error } = await sb.storage.getBucket(PHOTO_BUCKET);
+    if (error) throw error;
+    if (data.public) throw new Error('bucket is public');
+    return `bucket "${PHOTO_BUCKET}" is private`;
+  }, 'In Supabase → Storage, create a private bucket named box-photos.');
+  await step('upload', 'Save a test photo', ['bucket'], async () => {
+    const { error } = await sb.storage.from(PHOTO_BUCKET).upload(testPath, testBytes, { contentType: 'image/jpeg', upsert: true });
+    if (error) throw error;
+    return `${testBytes.length} bytes saved`;
+  }, 'Check SUPABASE_SERVICE_ROLE_KEY in Vercel and the box-photos bucket settings.');
+  await step('list', 'Find the test photo again', ['upload'], async () => {
+    const { data, error } = await sb.storage.from(PHOTO_BUCKET).list('_selftest');
+    if (error) throw error;
+    if (!(data || []).some(f => f.name === 'check.jpg')) throw new Error('test photo not listed');
+    return 'listed';
+  });
+  await step('signed', 'Open the test photo by link (as /ops/photos does)', ['upload'], async () => {
+    const { data, error } = await sb.storage.from(PHOTO_BUCKET).createSignedUrl(testPath, 60);
+    if (error) throw error;
+    const r = await fetch(data.signedUrl);
+    if (!r.ok) throw new Error('link returned HTTP ' + r.status);
+    const got = Buffer.from(await r.arrayBuffer());
+    if (!got.equals(testBytes)) throw new Error('downloaded bytes differ from the upload');
+    return 'same bytes came back';
+  });
+  await step('cleanup', 'Delete the test photo', ['upload'], async () => {
+    const { error } = await sb.storage.from(PHOTO_BUCKET).remove([testPath]);
+    if (error) throw error;
+    return 'deleted';
+  });
+
+  const driveOn = drive.isConfigured();
+  await step('drive-config', 'Google Drive copy is set up', [], () => {
+    if (!driveOn) {
+      const missing = ['GOOGLE_OAUTH_CLIENT_ID', 'GOOGLE_OAUTH_CLIENT_SECRET', 'GOOGLE_DRIVE_REFRESH_TOKEN', 'GOOGLE_DRIVE_PHOTOS_FOLDER_ID']
+        .filter(k => !process.env[k]);
+      throw new Error('missing in Vercel: ' + missing.join(', '));
+    }
+    return 'all four settings present';
+  }, 'Follow docs/runbooks/google-drive-photos.md steps 1-4.');
+  let checkFolder = null;
+  await step('drive-signin', 'Google sign-in works and the photos folder is reachable', ['drive-config'], async () => {
+    try {
+      checkFolder = await drive.ensureDayFolder({ routeKey: '_system-check', forDate: REHEARSAL_DATE, driverName: 'System check' });
+    } catch (e) { const c = drive.classifyDriveError(e); throw Object.assign(new Error(c.hint), { hint: c.hint }); }
+    return 'signed in; folder ok';
+  }, 'See docs/runbooks/google-drive-photos.md, "When the Drive copy stops".');
+  await step('drive-upload', 'Copy a test file to Drive and see it there', ['drive-signin'], async () => {
+    try {
+      await drive.uploadPhoto({ folderId: checkFolder.id, filename: 'check.jpg', buffer: testBytes, mimeType: 'image/jpeg' });
+      const names = await drive.listFileNames(checkFolder.id);
+      if (!names.has('check.jpg')) throw new Error('uploaded file not listed');
+    } catch (e) { const c = e.hint ? e : drive.classifyDriveError(e); throw Object.assign(new Error(c.hint || c.message), { hint: c.hint || c.message }); }
+    return 'copied to PPF Box Photos/_system-check';
+  }, 'See docs/runbooks/google-drive-photos.md, "When the Drive copy stops".');
+
+  await step('telegram', 'Telegram bot reachable (no message sent)', [], async () => {
+    if (!process.env.TELEGRAM_CHAT_ID) throw new Error('TELEGRAM_CHAT_ID not set');
+    const { tgCall } = require('../_lib/telegram');
+    const me = await tgCall('getMe', {});
+    return me && me.username ? `bot @${me.username}` : 'bot reachable';
+  }, 'Check TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in Vercel.');
+
+  const fails = steps.filter(x => x.status === 'fail').length;
+  return res.status(200).json({ ok: fails === 0, failed: fails, ran_at: new Date().toISOString(), steps });
+}
+
+// ─── clear rehearsal photos (operators) ──────────────────────────────
+async function handleRehearsalClear(req, res) {
+  const sess = await requireRole(req, res, ['operator']);
+  if (!sess) return;
+  try {
+    const sb = supabase();
+    const { data: subs, error } = await sb.from('route_photo_submissions')
+      .select('id,route_key,driver_id').eq('for_date', REHEARSAL_DATE);
+    if (error) throw error;
+    let removed = 0;
+    for (const sub of subs || []) {
+      const prefix = photoPrefix(REHEARSAL_DATE, sub.route_key, sub.driver_id);
+      const { data: files, error: le } = await sb.storage.from(PHOTO_BUCKET).list(prefix, { limit: 1000 });
+      if (le && !/not found/i.test(le.message || '')) throw le;
+      const paths = (files || []).map(f => `${prefix}/${f.name}`);
+      if (paths.length) {
+        const { error: re } = await sb.storage.from(PHOTO_BUCKET).remove(paths);
+        if (re) throw re;
+        removed += paths.length;
+      }
+      await sb.from('route_photo_submissions').delete().eq('id', sub.id);
+    }
+    return res.status(200).json({ ok: true, removed_photos: removed, removed_rows: (subs || []).length });
+  } catch (err) {
+    console.error('rehearsal-clear error:', err && (err.stack || err.message || err));
     return res.status(500).json({ error: 'server error' });
   }
 }
