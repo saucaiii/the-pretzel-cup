@@ -3,12 +3,23 @@
 // Dispatch by ?action= :
 //   route (default, POST)   — existing JSON submit; on photo days this also
 //                              enforces that every active stop has a photo and
-//                              posts the Drive folder link to Telegram once.
+//                              posts the /ops/photos link to Telegram once.
+//                              Operators skip the photo gate (backfill path).
 //   photo (POST)            — one box photo for one stop; JSON with base64
-//                              `file` (client resizes to ~1200px JPEG first).
-//                              Uploads to Drive, upserts route_photo_submissions.
-//   photo-status (GET)      — current photos_count / stops_total / folder_link
+//                              `file` (client resizes to ~1400px JPEG first).
+//                              Stores it in the private Supabase Storage bucket
+//                              `box-photos`, upserts route_photo_submissions.
+//   photo-status (GET)      — photos_count / stops_total / done_stop_ids / link
 //                              for (routeKey, forDate), so the UI can gate submit.
+//   photo-list (GET)        — operator only: signed URLs for a date + route,
+//                              used by /ops/photos.
+//
+// Photos used to go to Google Drive through a service account. That never
+// worked: the account was not on the folder, and service accounts cannot own
+// uploaded files in a personal Drive (no storage quota). Supabase Storage is
+// already in the stack and needs no extra setup. route_photo_submissions keeps
+// its old column names: drive_folder_id holds the storage prefix and
+// drive_folder_link holds the /ops/photos link.
 //
 // Folded into a single serverless function to stay under Vercel Hobby's
 // 12-function cap. The existing route-submit behavior is byte-for-byte
@@ -48,6 +59,44 @@ const parseBody = req => (typeof req.body === 'object' && req.body !== null)
   ? req.body
   : (() => { try { return JSON.parse(req.body || '{}'); } catch { return {}; } })();
 
+// ─── box-photo storage (Supabase Storage) ──────────────────────────
+const PHOTO_BUCKET = 'box-photos';
+const photoPrefix = (forDate, routeKey, driverId) => `${forDate}/${routeKey}/${driverId}`;
+const opsPhotosLink = (req, forDate, routeKey) => {
+  const host = (req.headers && (req.headers['x-forwarded-host'] || req.headers.host)) || 'the-pretzel-cup.vercel.app';
+  const proto = /^localhost|^127\./.test(host) ? 'http' : 'https';
+  return `${proto}://${host}/ops/photos?date=${encodeURIComponent(forDate)}&route=${encodeURIComponent(routeKey)}`;
+};
+
+let _bucketReady = false;
+async function ensurePhotoBucket(sb) {
+  if (_bucketReady) return;
+  const { data, error } = await sb.storage.getBucket(PHOTO_BUCKET);
+  if (data && !error) { _bucketReady = true; return; }
+  const { error: ce } = await sb.storage.createBucket(PHOTO_BUCKET, {
+    public: false,
+    fileSizeLimit: 5 * 1024 * 1024,
+    allowedMimeTypes: ['image/jpeg', 'image/png', 'image/webp'],
+  });
+  // Another request may have created it a moment ago.
+  if (ce && !/already exists|duplicate/i.test(ce.message || '')) throw ce;
+  _bucketReady = true;
+}
+
+// Stop ids (among `activeIds`) that have a stored photo for this driver/day/route.
+async function storedStopIds(sb, forDate, routeKey, driverId, activeIds) {
+  const { data, error } = await sb.storage.from(PHOTO_BUCKET)
+    .list(photoPrefix(forDate, routeKey, driverId), { limit: 1000 });
+  if (error) {
+    if (/not found/i.test(error.message || '')) return [];
+    throw error;
+  }
+  const active = new Set(activeIds);
+  return (data || [])
+    .map(f => String(f.name || '').replace(/\.jpe?g$/i, ''))
+    .filter(id => active.has(id));
+}
+
 // ─── best-effort sheet writers ─────────────────────────────────────
 async function pushToSheet(args) {
   try {
@@ -76,6 +125,7 @@ module.exports = async function handler(req, res) {
 
   if (req.method === 'GET') {
     if (action === 'photo-status') return handlePhotoStatus(req, res);
+    if (action === 'photo-list') return handlePhotoList(req, res);
     res.setHeader('Allow', 'POST'); return res.status(405).json({ error: 'method not allowed' });
   }
   if (req.method !== 'POST') {
@@ -87,7 +137,7 @@ module.exports = async function handler(req, res) {
 };
 
 // Expose pure helpers for tests + the HTML (bundled by hand).
-module.exports.__helpers = { isPhotoDay, PHOTO_ANCHOR_ISO, PHOTO_PERIOD_DAYS };
+module.exports.__helpers = { isPhotoDay, PHOTO_ANCHOR_ISO, PHOTO_PERIOD_DAYS, PHOTO_BUCKET, photoPrefix };
 
 // Raise JSON body size cap so a ~400 KB base64 photo payload fits. The
 // Vercel Node runtime honors this when present; ignored elsewhere.
@@ -162,8 +212,9 @@ async function handleRouteSubmit(req, res) {
     // ─── Photo-day gate (fail BEFORE touching returns) ───────────
     // Driver must have uploaded one photo per active stop on the route
     // via ?action=photo before this submit can land.
+    // Operators skip it: they backfill days a driver could not submit.
     let photoRowId = null, photoCount = 0, stopsTotal = 0;
-    if (isPhotoDay(targetDate)) {
+    if (isPhotoDay(targetDate) && sess.role !== 'operator') {
       const { data: activeStops, error: as } = await sb
         .from('stops').select('id').eq('route_key', routeKey).eq('active', true);
       if (as) throw as;
@@ -325,61 +376,42 @@ async function handlePhotoUpload(req, res) {
     if (stop.route_key !== routeKey) return res.status(400).json({ error: 'stop not in route' });
     if (!stop.active) return res.status(409).json({ error: 'stop inactive' });
 
-    const { ensureRouteDriverFolder, uploadPhoto, classifyDriveError, sanitize } = require('../_lib/drive');
-    let folder, file;
+    const prefix = photoPrefix(forDate, routeKey, sess.sub);
     try {
-      folder = await ensureRouteDriverFolder({ routeKey, forDate, driverName: sess.name });
-      const nn = String(stop.stop_order || 0).padStart(2, '0');
-      const filename = `${nn}-${sanitize(stop.name)}.jpg`;
-      file = await uploadPhoto({ folderId: folder.id, filename, buffer, mimeType });
+      await ensurePhotoBucket(sb);
+      const { error: upErr } = await sb.storage.from(PHOTO_BUCKET)
+        .upload(`${prefix}/${stopId}.jpg`, buffer, { contentType: mimeType, upsert: true });
+      if (upErr) throw upErr;
     } catch (e) {
-      const c = classifyDriveError(e);
-      console.error('drive error:', c);
-      return res.status(502).json({ error: 'drive upload failed', kind: c.kind, hint: c.hint });
+      const msg = (e && (e.message || String(e))) || 'unknown';
+      console.error('photo storage error:', msg);
+      return res.status(502).json({ error: 'photo upload failed', hint: `storage: ${msg.slice(0, 160)}` });
     }
 
-    // Upsert the per-(date, route, driver) row; count bumps only on create.
-    const { data: existing } = await sb.from('route_photo_submissions')
-      .select('id,photos_count').eq('for_date', forDate)
-      .eq('route_key', routeKey).eq('driver_id', sess.sub).maybeSingle();
+    // Count from what is actually stored, so retries and retakes never double count.
+    const { data: activeStops, error: ase } = await sb.from('stops').select('id').eq('route_key', routeKey).eq('active', true);
+    if (ase) throw ase;
+    const activeIds = (activeStops || []).map(r => r.id);
+    const doneIds = await storedStopIds(sb, forDate, routeKey, sess.sub, activeIds);
+    const link = opsPhotosLink(req, forDate, routeKey);
 
-    let photoRow;
-    if (existing) {
-      const nextCount = existing.photos_count + (file.created ? 1 : 0);
-      const { data: upd, error: uee } = await sb.from('route_photo_submissions')
-        .update({
-          photos_count: nextCount,
-          drive_folder_id: folder.id,
-          drive_folder_link: folder.webViewLink,
-          updated_at: new Date().toISOString(),
-        })
-        .eq('id', existing.id)
-        .select('id,photos_count,drive_folder_link').single();
-      if (uee) throw uee;
-      photoRow = upd;
-    } else {
-      const { data: ins, error: ie } = await sb.from('route_photo_submissions')
-        .insert({
-          for_date: forDate, route_key: routeKey, driver_id: sess.sub,
-          drive_folder_id: folder.id, drive_folder_link: folder.webViewLink,
-          photos_count: file.created ? 1 : 0,
-        })
-        .select('id,photos_count,drive_folder_link').single();
-      if (ie) throw ie;
-      photoRow = ins;
-    }
-
-    const { data: activeStops } = await sb.from('stops').select('id').eq('route_key', routeKey).eq('active', true);
-    const stopsTotal = (activeStops || []).length;
+    const { data: photoRow, error: pe } = await sb.from('route_photo_submissions')
+      .upsert({
+        for_date: forDate, route_key: routeKey, driver_id: sess.sub,
+        drive_folder_id: prefix, drive_folder_link: link,
+        photos_count: doneIds.length,
+        updated_at: new Date().toISOString(),
+      }, { onConflict: 'for_date,route_key,driver_id' })
+      .select('id,photos_count,drive_folder_link').single();
+    if (pe) throw pe;
 
     return res.status(200).json({
       ok: true,
-      created: !!file.created,
       stop_id: stopId,
       photos_count: photoRow.photos_count,
-      stops_total: stopsTotal,
+      stops_total: activeIds.length,
+      done_stop_ids: doneIds,
       folder_link: photoRow.drive_folder_link,
-      file_link: file.webViewLink,
     });
   } catch (err) {
     console.error('photo upload error:', err && (err.stack || err.message || err));
@@ -407,7 +439,14 @@ async function handlePhotoStatus(req, res) {
       .select('photos_count,drive_folder_link,telegram_message_id')
       .eq('for_date', forDate).eq('route_key', routeKey).eq('driver_id', sess.sub)
       .maybeSingle();
-    const photosCount = row ? row.photos_count : 0;
+    let doneIds = [];
+    let photosCount = row ? row.photos_count : 0;
+    if (required) {
+      try {
+        doneIds = await storedStopIds(sb, forDate, routeKey, sess.sub, activeStops.map(r => r.id));
+        photosCount = doneIds.length;  // storage is the truth; the row can lag
+      } catch (e) { console.error('photo-status list:', e && (e.message || e)); }
+    }
     return res.status(200).json({
       ok: true,
       required,
@@ -415,11 +454,77 @@ async function handlePhotoStatus(req, res) {
       period_days: PHOTO_PERIOD_DAYS,
       photos_count: photosCount,
       stops_total: stopsTotal,
+      done_stop_ids: doneIds,
       folder_link: row ? row.drive_folder_link : null,
       telegram_posted: !!(row && row.telegram_message_id),
     });
   } catch (err) {
     console.error('photo-status error:', err && (err.stack || err.message || err));
+    return res.status(500).json({ error: 'server error' });
+  }
+}
+
+// ─── photo list (operators) ──────────────────────────────────────────
+async function handlePhotoList(req, res) {
+  const sess = await requireRole(req, res, ['operator']);
+  if (!sess) return;
+
+  const routeKey = typeof (req.query && req.query.route) === 'string' ? req.query.route : '';
+  const forDate  = typeof (req.query && req.query.date) === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.date)
+    ? req.query.date : null;
+  if (!forDate) return res.status(400).json({ error: 'date required (YYYY-MM-DD)' });
+
+  try {
+    const sb = supabase();
+    let q = sb.from('route_photo_submissions')
+      .select('route_key,driver_id,photos_count,updated_at,telegram_message_id')
+      .eq('for_date', forDate);
+    if (routeKey) q = q.eq('route_key', routeKey);
+    const { data: subs, error: se } = await q;
+    if (se) throw se;
+
+    const driverIds = [...new Set((subs || []).map(r => r.driver_id))];
+    const routeKeys = [...new Set((subs || []).map(r => r.route_key))];
+    const [{ data: people }, { data: routes }, { data: stops }] = await Promise.all([
+      driverIds.length ? sb.from('people').select('id,name').in('id', driverIds) : Promise.resolve({ data: [] }),
+      routeKeys.length ? sb.from('routes').select('key,label').in('key', routeKeys) : Promise.resolve({ data: [] }),
+      routeKeys.length ? sb.from('stops').select('id,name,town,stop_order,route_key').in('route_key', routeKeys) : Promise.resolve({ data: [] }),
+    ]);
+    const nameOf  = Object.fromEntries((people || []).map(p => [p.id, p.name]));
+    const labelOf = Object.fromEntries((routes || []).map(r => [r.key, r.label]));
+    const stopOf  = Object.fromEntries((stops || []).map(s => [s.id, s]));
+
+    const groups = [];
+    for (const sub of subs || []) {
+      const prefix = photoPrefix(forDate, sub.route_key, sub.driver_id);
+      const { data: files, error: le } = await sb.storage.from(PHOTO_BUCKET).list(prefix, { limit: 1000 });
+      if (le && !/not found/i.test(le.message || '')) throw le;
+      const paths = (files || []).filter(f => /\.jpe?g$/i.test(f.name)).map(f => `${prefix}/${f.name}`);
+      let signed = [];
+      if (paths.length) {
+        const { data: urls, error: ue } = await sb.storage.from(PHOTO_BUCKET).createSignedUrls(paths, 3600);
+        if (ue) throw ue;
+        signed = urls || [];
+      }
+      const photos = signed.map(u => {
+        const stopId = String(u.path || '').split('/').pop().replace(/\.jpe?g$/i, '');
+        const st = stopOf[stopId] || {};
+        return { stop_id: stopId, stop_name: st.name || stopId, town: st.town || '', stop_order: st.stop_order || 0, url: u.signedUrl };
+      }).sort((a, b) => a.stop_order - b.stop_order);
+      groups.push({
+        route_key: sub.route_key,
+        route_label: labelOf[sub.route_key] || sub.route_key,
+        driver_name: nameOf[sub.driver_id] || 'Unknown',
+        photos_count: sub.photos_count,
+        submitted: !!sub.telegram_message_id,
+        updated_at: sub.updated_at,
+        photos,
+      });
+    }
+    groups.sort((a, b) => a.route_label.localeCompare(b.route_label));
+    return res.status(200).json({ ok: true, for_date: forDate, groups });
+  } catch (err) {
+    console.error('photo-list error:', err && (err.stack || err.message || err));
     return res.status(500).json({ error: 'server error' });
   }
 }

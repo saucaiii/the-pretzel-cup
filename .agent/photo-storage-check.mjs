@@ -1,0 +1,161 @@
+// Smoke test for the Supabase Storage box-photo flow in api/driver/submit.js.
+// Uses an in-memory fake Supabase client (tables + storage). No network.
+// Run: node .agent/photo-storage-check.mjs
+import { createRequire } from 'module';
+const require = createRequire(import.meta.url);
+process.env.APP_JWT_SECRET = 'test-secret-only-for-local-smoke-0123456789';
+process.env.TELEGRAM_CHAT_ID = '-1000';
+
+const auth = require('../api/_lib/auth.js');
+
+// ── fake supabase ──────────────────────────────────────────────
+const DRIVER = '11111111-1111-1111-1111-111111111111';
+const OPER   = '22222222-2222-2222-2222-222222222222';
+const tables = {
+  people: [{ id: DRIVER, name: 'Test Driver', active: true }, { id: OPER, name: 'Test Operator', active: true }],
+  routes: [{ key: 'TST', label: 'Test Route' }],
+  stops: [
+    { id: 's1', route_key: 'TST', active: true,  name: 'Stop One', town: 'TownA', stop_order: 1, singles_drop: 5, doubles_drop: 5 },
+    { id: 's2', route_key: 'TST', active: true,  name: 'Stop Two', town: 'TownB', stop_order: 2, singles_drop: 5, doubles_drop: 5 },
+    { id: 's3', route_key: 'TST', active: false, name: 'Old Stop', town: 'TownC', stop_order: 3, singles_drop: 5, doubles_drop: 5 },
+  ],
+  route_photo_submissions: [],
+  returns: [],
+};
+const files = new Map();   // path -> bytes
+let bucket = null;
+let tgSent = [];
+
+function qb(name) {
+  let rows = () => tables[name];
+  const filters = [];
+  let op = 'select', payload = null, conflict = null;
+  const apply = () => tables[name].filter(r => filters.every(f => f(r)));
+  const api = {
+    select() { return api; },
+    eq(k, v) { filters.push(r => r[k] === v); return api; },
+    in(k, vs) { filters.push(r => vs.includes(r[k])); return api; },
+    order() { return api; },
+    gte() { return api; }, lte() { return api; },
+    update(p) { op = 'update'; payload = p; return api; },
+    insert(p) { op = 'insert'; payload = p; return api; },
+    upsert(p, o) { op = 'upsert'; payload = p; conflict = (o && o.onConflict || 'id').split(','); return api; },
+    run() {
+      if (op === 'select') return { data: apply(), error: null };
+      const list = Array.isArray(payload) ? payload : [payload];
+      const out = [];
+      for (const p of list) {
+        if (op === 'update') { apply().forEach(r => { Object.assign(r, p); out.push(r); }); continue; }
+        let hit = op === 'upsert' ? tables[name].find(r => conflict.every(c => r[c] === p[c])) : null;
+        if (hit) Object.assign(hit, p);
+        else { hit = { id: 'row' + (tables[name].length + 1), photos_count: 0, telegram_message_id: null, ...p }; tables[name].push(hit); }
+        out.push(hit);
+      }
+      return { data: out, error: null };
+    },
+    maybeSingle() { const r = api.run(); return Promise.resolve({ data: r.data[0] || null, error: null }); },
+    single() { const r = api.run(); return Promise.resolve({ data: r.data[0], error: r.data[0] ? null : { message: 'no row' } }); },
+    then(res, rej) { return Promise.resolve(api.run()).then(res, rej); },
+  };
+  return api;
+}
+const fake = {
+  from: qb,
+  storage: {
+    async getBucket(id) { return bucket === id ? { data: { id }, error: null } : { data: null, error: { message: 'Bucket not found' } }; },
+    async createBucket(id, opts) { if (opts.public !== false) throw new Error('bucket must be private'); bucket = id; return { data: { name: id }, error: null }; },
+    from(b) {
+      return {
+        async upload(path, buf, opts) {
+          if (b !== bucket) return { error: { message: 'Bucket not found' } };
+          if (files.has(path) && !opts.upsert) return { error: { message: 'exists' } };
+          files.set(path, buf); return { data: { path }, error: null };
+        },
+        async list(prefix) {
+          const names = [...files.keys()].filter(p => p.startsWith(prefix + '/')).map(p => ({ name: p.slice(prefix.length + 1) }));
+          return { data: names, error: null };
+        },
+        async createSignedUrls(paths) { return { data: paths.map(p => ({ path: p, signedUrl: 'https://signed.example.com/' + p })), error: null }; },
+      };
+    },
+  },
+};
+auth.__setSupabaseForTests(fake);
+
+// Telegram stub
+const tg = require('../api/_lib/telegram.js');
+tg.tgCall = async (m, body) => { tgSent.push(body.text); return { message_id: 42 }; };
+// Sheet stub
+const sheet = require('../api/_lib/sheet.js');
+sheet.appendRouteRow = async () => ({ ok: true });
+sheet.appendBoxPhotoRow = async () => ({ ok: true });
+
+const handler = require('../api/driver/submit.js');
+
+async function call({ method = 'GET', query = {}, body, who = DRIVER, role = 'driver' }) {
+  const token = await auth.signSession({ sub: who, name: who === DRIVER ? 'Test Driver' : 'Test Operator', role });
+  const req = { method, query, body, headers: { cookie: `ppf_session=${token}`, host: 'the-pretzel-cup.vercel.app' } };
+  let status = 200, json = null;
+  const res = { setHeader() {}, status(s) { status = s; return res; }, json(j) { json = j; return res; } };
+  await handler(req, res);
+  return { status, json };
+}
+
+let fails = 0;
+const ok = (cond, msg) => { console.log((cond ? 'PASS ' : 'FAIL ') + msg); if (!cond) fails++; };
+const jpeg = Buffer.alloc(4096, 7).toString('base64');
+const FRI = '2026-12-18';
+
+// 1. status before any upload
+let r = await call({ query: { action: 'photo-status', forDate: FRI, routeKey: 'TST' } });
+ok(r.status === 200 && r.json.required && r.json.photos_count === 0 && r.json.stops_total === 2, 'status: 0/2 before uploads');
+
+// 2. upload s1 creates private bucket and counts 1
+r = await call({ method: 'POST', query: { action: 'photo' }, body: { forDate: FRI, routeKey: 'TST', stopId: 's1', file: jpeg } });
+ok(r.status === 200 && r.json.photos_count === 1 && r.json.stops_total === 2, 'upload s1 -> 1/2');
+ok(bucket === 'box-photos', 'bucket created (private)');
+ok(files.has(`${FRI}/TST/${DRIVER}/s1.jpg`), 'stored at date/route/driver/stop.jpg');
+ok(/\/ops\/photos\?date=2026-12-18&route=TST$/.test(r.json.folder_link), 'link points at /ops/photos');
+
+// 3. retake s1 does not double count
+r = await call({ method: 'POST', query: { action: 'photo' }, body: { forDate: FRI, routeKey: 'TST', stopId: 's1', file: jpeg } });
+ok(r.status === 200 && r.json.photos_count === 1, 'retake s1 stays 1/2');
+
+// 4. inactive stop is refused
+r = await call({ method: 'POST', query: { action: 'photo' }, body: { forDate: FRI, routeKey: 'TST', stopId: 's3', file: jpeg } });
+ok(r.status === 409, 'inactive stop refused');
+
+// 5. non photo day refused
+r = await call({ method: 'POST', query: { action: 'photo' }, body: { forDate: '2026-12-19', routeKey: 'TST', stopId: 's1', file: jpeg } });
+ok(r.status === 400, 'non photo day refused');
+
+// 6. driver submit blocked at 1/2
+const entries = [{ stopId: 's1', soldSingles: 1, soldDoubles: 0 }, { stopId: 's2', soldSingles: 0, soldDoubles: 1 }];
+r = await call({ method: 'POST', body: { forDate: FRI, routeKey: 'TST', entries } });
+ok(r.status === 409 && r.json.missing_count === 1, 'driver submit blocked with 1 missing');
+
+// 7. status lists done stop ids
+r = await call({ query: { action: 'photo-status', forDate: FRI, routeKey: 'TST' } });
+ok(JSON.stringify(r.json.done_stop_ids) === '["s1"]', 'status done_stop_ids = [s1]');
+
+// 8. upload s2 -> 2/2, then submit passes and posts Telegram once
+r = await call({ method: 'POST', query: { action: 'photo' }, body: { forDate: FRI, routeKey: 'TST', stopId: 's2', file: jpeg } });
+ok(r.json.photos_count === 2, 'upload s2 -> 2/2');
+r = await call({ method: 'POST', body: { forDate: FRI, routeKey: 'TST', entries } });
+ok(r.status === 200 && r.json.telegram_posted, 'driver submit passes, telegram posted');
+ok(tgSent.length === 1 && tgSent[0].includes('/ops/photos?date=2026-12-18&route=TST'), 'telegram text has ops link');
+r = await call({ method: 'POST', body: { forDate: FRI, routeKey: 'TST', entries } });
+ok(r.status === 200 && tgSent.length === 1, 're-submit does not post again');
+
+// 9. operator backfill on 12-04 with no photos
+r = await call({ method: 'POST', body: { forDate: '2026-12-04', routeKey: 'TST', entries }, who: OPER, role: 'operator' });
+ok(r.status === 200, 'operator can backfill a photo day without photos');
+
+// 10. photo-list: operator gets signed URLs, driver refused
+r = await call({ query: { action: 'photo-list', date: FRI, route: 'TST' }, who: OPER, role: 'operator' });
+ok(r.status === 200 && r.json.groups.length === 1 && r.json.groups[0].photos.length === 2 && r.json.groups[0].photos[0].stop_name === 'Stop One', 'photo-list returns 2 signed photos in stop order');
+r = await call({ query: { action: 'photo-list', date: FRI } });
+ok(r.status === 403 || r.status === 401, 'photo-list refused for drivers');
+
+console.log(fails ? `\n${fails} FAILED` : '\nALL PASS');
+process.exit(fails ? 1 : 0);

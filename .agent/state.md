@@ -1,50 +1,41 @@
 # Working memory (short-term). Keep under 60 lines.
-Branch: agent/james-replaces-julianna
-Task: james-replaces-julianna (staff offboarding + people.active flag)
-Status: implemented, reviewed, draft PR. Waiting for the human: merge, apply p27, deploy,
-  run the runbook. Nothing was applied to any database or deployed by the agent.
-Started: 2026-12-10 (plan approved by the user with approve-plan.sh at 14:47Z)
+Branch: agent/driver-photo-storage
+Task: driver-photo-storage (box photos never saved; gallery picker; keep photos on phone)
+Status: implemented and tested locally. Draft PR next. Nothing deployed or applied by the agent.
+Started: 2026-12-21. Risk: MEDIUM (no high-risk paths; api/_lib/drive.js left in place, unused).
+Previous task (james-replaces-julianna) merged as PR #64.
 
-## Context
-- User decisions (directly, in the starting session): the new driver takes over the
-  departed driver's responsibilities; add him as a new person; she "should be removed so
-  she can no longer access the site"; "Be more ambitious ... make the best choices".
-- Agent choice under that mandate: stopgap SQL today + a proper `active` flag with
-  session revocation and /ops/people controls. Never hard-delete (history, FK rules).
+## Diagnosis (evidence)
+- route_photo_submissions had 0 rows ever: no photo has ever saved (12-04, 12-18).
+- Driver screenshot (12-18): "drive upload failed: GOOGLE_DRIVE_PARENT_ID may be wrong or not
+  shared with the service account" (Drive 404).
+- Drive folder "Bi-weekly Box Photos": only owner + "anyone with link: editor"; service account
+  not on it; no route/date subfolders ever created.
+- Even if shared, service accounts cannot own uploaded files in a personal Drive (no quota).
+- returns: no rows for 2026-12-04 or 2026-12-18. The photo gate blocked every submit.
+- Vercel Hobby keeps runtime logs 1 hour, so Friday's server errors are gone.
+- Earlier "fixes" (PR #60, #63) only changed the photo-day date; upload path never tested.
 
 ## Progress
-- p27_people_active.sql: active + deactivated_at; verify_pin/set_pin respect it;
-  deactivate_person / reactivate_person / add_person. schema.sql synced.
-- api/_lib/auth.js: readSession re-checks people.active (60 s cache, store sessions
-  skipped, missing column fails soft, other errors use the stale answer or reject).
-- Roster, Telegram lookups, mentions, audience sizes: active only. Shift POST, route
-  primary driver and time-off cover refuse an inactive person.
-- api/schedule.js resource=people: GET with flag, PATCH {active,...}, POST add person.
-- ops/people: Deactivate (hand shifts to), Reactivate, Add person. ops/onboard dropdown.
-- signin.html fallback, seed.sql, README: departed driver replaced by the new one.
-- docs/runbooks/staff-change-2026-12.md: Part A (today), Part B (after p27 + deploy).
-- .agent/verify-signin.mjs stub updated for the new roster query (14/14).
+- api/driver/submit.js: photos -> private Supabase Storage bucket `box-photos`
+  (<forDate>/<routeKey>/<driverId>/<stopId>.jpg, upsert, bucket auto-created private).
+  Count from stored files. photo-status returns done_stop_ids. New photo-list (operator).
+  Operators skip the photo gate (backfill 12-04 / 12-18). Telegram link -> /ops/photos.
+- driver/index.html: Camera + Gallery buttons; photos kept in IndexedDB until uploaded and
+  re-sent on reopen; thumbnails; "Save to phone" (share sheet / download) for camera shots;
+  new dialog copy; operators not gated.
+- ops/photos/index.html (new) + nav link in assets/ops-nav.js.
 
 ## Validation
-- npm test 217/217 (24 -> 26 new in tests/people-active.test.mjs). The first run showed
-  75/77 only because node_modules was missing in this checkout; `npm ci` fixed it.
-- tests/guardrails.sh: 106/0 on a clean copy. In this checkout 5 retry-counter checks
-  fail because the fixture copies this checkout's untracked failures.json (kit issue).
-- eval-report.sh must be run with base origin/main (local main is 67 commits behind).
-- NOT verified: p27 and the runbook SQL on a real Postgres; live sign-in; Telegram taps;
-  the /ops/people page in a browser (a local mock server was denied by the session's
-  permission classifier, so only a syntax check of the page script ran).
+- .agent/photo-storage-check.mjs: 17/17 PASS (fake Supabase; upload, retake, inactive stop,
+  non photo day, gate, done ids, telegram once, operator backfill, photo-list auth).
+- Browser harness (mocked fetch, Date = 2026-12-18): offline pick keeps photo + message;
+  reopen re-uploads both; 3/3 enables gate; mobile layout checked.
+- Retry note: harness image step failed once. Root cause: context/environment issue (no PIL
+  in python3). Changed approach: generated the test image in the browser with canvas.
+- NOT verified: real Supabase Storage upload in production; iOS/Android share sheet and
+  camera/gallery pickers on real phones.
 
-## Handoffs
-- starting session -> this session: remaining plan handed over.
-- planner subagent (read-only): design gap check, folded into the plan.
-- implementer (this session) -> reviewer subagent: no blockers, 9 findings. Fixed:
-  reactivate cannot reset an active person's PIN; deactivate clears future time-off
-  cover and closes pending requests; uuid validation + lowercase id; operator rows locked
-  for the last-operator check; role=alert on errors; one-column layout up to 960px;
-  runbook undo guard. Not fixed: focus return on Cancel, unsaved handle edits lost on
-  re-render, SQL guards untested (need a real DB).
-
-## Retries
-- Bash blocked by policy 3 times: tool misuse (command text named guardrail paths or a
-  human-only script). Change: read those files with Read instead.
+## Human next steps
+- Merge the PR, `npm run deploy`, then test one upload on a phone before 2027-01-01.
+- Operator: open /driver, pick 12/04 and 12/18 and submit those routes to backfill sales.

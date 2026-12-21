@@ -306,6 +306,12 @@ footer { color: var(--ink-3); font-size: 11px; text-align: center; padding: 24px
 .photo-row .photo-btn.has-photo:hover { background: var(--ok); color: #000; }
 .photo-row .photo-err { color: var(--bad); font-size: 12px; }
 .photo-row input[type="file"] { position: absolute; left: -9999px; }
+.photo-row .photo-lbl { flex-basis: 100%; }
+.photo-row .photo-err:empty { display: none; }
+.photo-row .photo-err { flex-basis: 100%; }
+.photo-row .photo-thumb { width: 44px; height: 44px; border-radius: 8px; object-fit: cover; border: 1px solid var(--line-2); flex: none; }
+.photo-row .photo-thumb.pending { opacity: 0.55; border-style: dashed; border-color: var(--warn); }
+.photo-row .photo-save { background: transparent; border: 0; color: var(--ink-3); font-size: 12px; text-decoration: underline; padding: 4px 2px; cursor: pointer; }
 .stop.photo-missing { border-color: rgba(244,194,95,0.5); }
 .stop.photo-missing .photo-row .photo-lbl { color: var(--warn); }
 .stop.photo-done   { border-color: var(--ok); }
@@ -439,10 +445,10 @@ dialog.photo-dlg::backdrop { background: rgba(0,0,0,0.5); }
   <h3 id="photo-dlg-h">📸 Bi-weekly box day</h3>
   <p>It's a <b>photo Friday</b>. Before you can submit this route, you need one photo of every box on the route.</p>
   <ul>
-    <li>Tap <b>Add photo</b> on each stop; your phone's camera opens.</li>
-    <li>Snap the box so cleanliness is visible — inside and out.</li>
-    <li>Re-tap to retake if you don't love the shot. The latest one wins.</li>
-    <li>Photos go to a private Google Drive folder; one link lands in the group chat after you submit.</li>
+    <li>On each stop tap <b>Camera</b> to take the photo, or <b>Gallery</b> to pick one you already took.</li>
+    <li><b>Tip:</b> take the photos with your phone's own camera app, then add them with <b>Gallery</b>. That way every photo is also in your phone's photos.</li>
+    <li>Snap the box so cleanliness is visible — inside and out. Add it again to replace it; the latest one wins.</li>
+    <li>Your photos stay saved in this app on your phone until they upload, even if the app closes or you lose signal.</li>
   </ul>
   <label class="ack">
     <input type="checkbox" id="photo-dlg-ack">
@@ -506,8 +512,73 @@ const PhotoDay = (() => {
     return `${y}-${m}-${day}`;
   }
 
-  // Per-stop state kept in a Map keyed by stopId. { done: boolean, folderLink?: string }
+  // Per-stop state: { done: boolean }
   let state = { active: false, forDate: null, routeKey: null, stopsTotal: 0, photosCount: 0, folderLink: null, telegramPosted: false, byStop: Object.create(null), status: {} };
+
+  /* Local photo store (IndexedDB). Every photo is saved on the phone BEFORE it
+     uploads, so closing the app or losing signal never loses it. On the next
+     load, photos that did not upload are sent again automatically. */
+  const LocalPhotos = (() => {
+    const DB = 'ppf-box-photos', STORE = 'photos', KEEP_DAYS = 3;
+    let dbp = null;
+    function open() {
+      if (dbp) return dbp;
+      dbp = new Promise((resolve, reject) => {
+        if (!('indexedDB' in window)) return reject(new Error('no indexedDB'));
+        const req = indexedDB.open(DB, 1);
+        req.onupgradeneeded = () => req.result.createObjectStore(STORE, { keyPath: 'key' });
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+      dbp.catch(() => { dbp = null; });
+      return dbp;
+    }
+    async function tx(mode, fn) {
+      const db = await open();
+      return new Promise((resolve, reject) => {
+        const t = db.transaction(STORE, mode);
+        const out = fn(t.objectStore(STORE));
+        t.oncomplete = () => resolve(out && 'result' in out ? out.result : undefined);
+        t.onerror = () => reject(t.error);
+      });
+    }
+    const key = (forDate, routeKey, stopId) => `${forDate}|${routeKey}|${stopId}`;
+    return {
+      key,
+      async put(rec) { try { await tx('readwrite', st => st.put(rec)); return true; } catch (e) { return false; } },
+      async markUploaded(k) {
+        try {
+          const db = await open();
+          await new Promise((resolve, reject) => {
+            const t = db.transaction(STORE, 'readwrite');
+            const st = t.objectStore(STORE);
+            const g = st.get(k);
+            g.onsuccess = () => { if (g.result) { g.result.uploaded = true; st.put(g.result); } };
+            t.oncomplete = resolve; t.onerror = () => reject(t.error);
+          });
+        } catch (e) {}
+      },
+      async listFor(forDate, routeKey) {
+        try {
+          const all = await tx('readonly', st => st.getAll());
+          return (all || []).filter(r => r.forDate === forDate && r.routeKey === routeKey);
+        } catch (e) { return []; }
+      },
+      async prune() {
+        try {
+          const cutoff = Date.now() - KEEP_DAYS * 86400000;
+          const db = await open();
+          await new Promise((resolve, reject) => {
+            const t = db.transaction(STORE, 'readwrite');
+            const st = t.objectStore(STORE);
+            const c = st.openCursor();
+            c.onsuccess = () => { const cur = c.result; if (!cur) return; if ((cur.value.savedAt || 0) < cutoff) cur.delete(); cur.continue(); };
+            t.oncomplete = resolve; t.onerror = () => reject(t.error);
+          });
+        } catch (e) {}
+      },
+    };
+  })();
 
   async function fetchStatus(forDate, routeKey) {
     try {
@@ -529,6 +600,7 @@ const PhotoDay = (() => {
     state.photosCount = 0;
     state.folderLink = null;
     state.telegramPosted = false;
+    LocalPhotos.prune();
     if (!state.active) {
       removeBanner();
       setSubmitEnabled();
@@ -540,11 +612,27 @@ const PhotoDay = (() => {
       state.photosCount = st.photos_count || 0;
       state.folderLink = st.folder_link || null;
       state.telegramPosted = !!st.telegram_posted;
+      (st.done_stop_ids || []).forEach(id => { state.byStop[id] = { done: true }; });
     }
     injectPhotoRows();
     renderBanner();
     maybeShowReminder();
     setSubmitEnabled();
+    await restoreLocal(forDate, routeKey);
+  }
+
+  // Show photos kept on this phone and re-send any that never reached the server.
+  async function restoreLocal(forDate, routeKey) {
+    const recs = await LocalPhotos.listFor(forDate, routeKey);
+    for (const rec of recs) {
+      const row = document.querySelector(`.photo-row[data-stop="${CSS.escape(rec.stopId)}"]`);
+      if (!row) continue;
+      showThumb(row, rec.blob, !(rec.uploaded || (state.byStop[rec.stopId] && state.byStop[rec.stopId].done)));
+      if (rec.fromCamera) showSaveButton(row, rec.blob, rec.stopId);
+      if (!(state.byStop[rec.stopId] && state.byStop[rec.stopId].done)) {
+        await uploadBlob(rec.stopId, row, rec.blob, rec.key);
+      }
+    }
   }
 
   function removeBanner() {
@@ -557,16 +645,22 @@ const PhotoDay = (() => {
     const total = state.stopsTotal;
     const have = state.photosCount;
     const complete = total > 0 && have >= total;
-    const linkHtml = state.folderLink ? ` · <a href="${esc(state.folderLink)}" target="_blank" rel="noopener" style="color:inherit;border-bottom:1px dashed currentColor;">open folder</a>` : '';
     const html = `<div id="photo-day-banner" class="photo-day-banner${complete ? ' is-complete' : ''}">
       <span>${complete ? '✓' : '📸'}</span>
       <span>${complete
-        ? `<b>Box photos ready</b> — all ${total} boxes documented${linkHtml}`
-        : `<b>Bi-weekly box day</b> — photograph every box before submitting${linkHtml}`}</span>
+        ? `<b>Box photos ready</b> — all ${total} boxes documented`
+        : `<b>Bi-weekly box day</b> — photograph every box before submitting`}</span>
       <span class="count">${have} / ${total}</span>
     </div>`;
     const head = document.getElementById('route-head');
     if (head) head.insertAdjacentHTML('afterend', html);
+  }
+
+  function markDone(rowEl) {
+    const card = rowEl.closest('.stop');
+    if (card) { card.classList.remove('photo-missing'); card.classList.add('photo-done'); }
+    const lbl = rowEl.querySelector('.photo-lbl');
+    if (lbl) lbl.textContent = '✓ Box photo saved';
   }
 
   // Add a photo row to each stop card. Called after renderRoute() rebuilds the list.
@@ -577,35 +671,96 @@ const PhotoDay = (() => {
       const nm = card.querySelector('.name') ? card.querySelector('.name').textContent : 'box';
       const row = document.createElement('div');
       row.className = 'photo-row';
+      row.dataset.stop = stopId;
       row.innerHTML = `
         <span class="photo-lbl">Box photo</span>
-        <button type="button" class="photo-btn" data-stop="${stopId}" aria-label="Add photo for ${esc(nm)}">+ Add photo</button>
-        <span class="photo-err" data-err-for="${stopId}"></span>
-        <input type="file" accept="image/*" capture="environment" data-file-for="${stopId}">
+        <button type="button" class="photo-btn" data-src="camera" aria-label="Take photo of ${esc(nm)}">📷 Camera</button>
+        <button type="button" class="photo-btn" data-src="gallery" aria-label="Choose photo of ${esc(nm)} from gallery">🖼 Gallery</button>
+        <span class="photo-err" data-err-for="${esc(stopId)}"></span>
+        <input type="file" accept="image/*" capture="environment" data-kind="camera">
+        <input type="file" accept="image/*" data-kind="gallery">
       `;
       card.querySelector('.body').appendChild(row);
-      // Visual gate: mark missing until a photo lands.
-      card.classList.add('photo-missing');
-      const btn = row.querySelector('.photo-btn');
-      const input = row.querySelector('input[type="file"]');
-      btn.addEventListener('click', () => input.click());
-      input.addEventListener('change', (e) => onFilePicked(e, stopId, row));
+      const done = state.byStop[stopId] && state.byStop[stopId].done;
+      if (done) markDone(row); else card.classList.add('photo-missing');
+      const cam = row.querySelector('input[data-kind="camera"]');
+      const gal = row.querySelector('input[data-kind="gallery"]');
+      row.querySelector('[data-src="camera"]').addEventListener('click', () => cam.click());
+      row.querySelector('[data-src="gallery"]').addEventListener('click', () => gal.click());
+      cam.addEventListener('change', (e) => onFilePicked(e, stopId, row, true));
+      gal.addEventListener('change', (e) => onFilePicked(e, stopId, row, false));
     });
   }
 
-  async function onFilePicked(ev, stopId, rowEl) {
+  function showThumb(rowEl, blob, pending) {
+    let img = rowEl.querySelector('.photo-thumb');
+    if (!img) {
+      img = document.createElement('img');
+      img.className = 'photo-thumb';
+      img.alt = 'Box photo';
+      rowEl.insertBefore(img, rowEl.querySelector('.photo-btn'));
+    }
+    if (img.dataset.url) URL.revokeObjectURL(img.dataset.url);
+    const url = URL.createObjectURL(blob);
+    img.dataset.url = url;
+    img.src = url;
+    img.classList.toggle('pending', !!pending);
+  }
+
+  // Camera shots from a web page do not land in the phone's photos, so offer
+  // the share sheet ("Save Image") or a download as a backup copy.
+  function showSaveButton(rowEl, blob, stopId) {
+    if (rowEl.querySelector('.photo-save')) return;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'photo-save';
+    btn.textContent = 'Save to phone';
+    btn.addEventListener('click', async () => {
+      const name = `box-${state.forDate}-${stopId}.jpg`;
+      const file = new File([blob], name, { type: 'image/jpeg' });
+      try {
+        if (navigator.canShare && navigator.canShare({ files: [file] })) {
+          await navigator.share({ files: [file], title: 'Box photo' });
+          return;
+        }
+      } catch (e) { if (e && e.name === 'AbortError') return; }
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = name;
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+    });
+    rowEl.insertBefore(btn, rowEl.querySelector('.photo-err'));
+  }
+
+  async function onFilePicked(ev, stopId, rowEl, fromCamera) {
     const file = ev.target.files && ev.target.files[0];
     ev.target.value = '';  // allow re-pick of same file
     if (!file) return;
-    const btn  = rowEl.querySelector('.photo-btn');
     const errE = rowEl.querySelector('.photo-err');
     errE.textContent = '';
-    btn.disabled = true;
-    const originalLabel = btn.textContent;
-    btn.textContent = 'Resizing…';
+    let blob;
     try {
-      const blob = await resizeToJpeg(file, 1400, 0.82);
-      btn.textContent = 'Uploading…';
+      blob = await resizeToJpeg(file, 1400, 0.82);
+    } catch (e) {
+      errE.textContent = 'Could not read that photo. Try another one, or use Camera.';
+      return;
+    }
+    const k = LocalPhotos.key(state.forDate, state.routeKey, stopId);
+    await LocalPhotos.put({ key: k, forDate: state.forDate, routeKey: state.routeKey, stopId, blob, fromCamera, uploaded: false, savedAt: Date.now() });
+    showThumb(rowEl, blob, true);
+    if (fromCamera) showSaveButton(rowEl, blob, stopId);
+    await uploadBlob(stopId, rowEl, blob, k);
+  }
+
+  async function uploadBlob(stopId, rowEl, blob, localKey) {
+    const btns = rowEl.querySelectorAll('.photo-btn');
+    const errE = rowEl.querySelector('.photo-err');
+    const lbl  = rowEl.querySelector('.photo-lbl');
+    btns.forEach(b => { b.disabled = true; });
+    if (lbl) lbl.textContent = 'Uploading…';
+    errE.textContent = '';
+    try {
       const b64 = await blobToBase64(blob);
       const r = await fetch('/api/driver/submit?action=photo', {
         method: 'POST',
@@ -628,18 +783,22 @@ const PhotoDay = (() => {
       state.stopsTotal  = j.stops_total;
       state.folderLink  = j.folder_link || state.folderLink;
       state.byStop[stopId] = { done: true };
-      btn.textContent = '✓ Photo saved';
-      btn.classList.add('has-photo');
-      const card = rowEl.closest('.stop');
-      if (card) { card.classList.remove('photo-missing'); card.classList.add('photo-done'); }
+      (j.done_stop_ids || []).forEach(id => { state.byStop[id] = { done: true }; });
+      await LocalPhotos.markUploaded(localKey);
+      const thumb = rowEl.querySelector('.photo-thumb');
+      if (thumb) thumb.classList.remove('pending');
+      markDone(rowEl);
       renderBanner();
       setSubmitEnabled();
     } catch (e) {
-      btn.textContent = originalLabel;
-      errE.textContent = (e && e.message) || 'upload failed — try again';
+      if (lbl) lbl.textContent = 'Box photo';
+      const offline = !navigator.onLine || (e && e.name === 'TypeError');
+      errE.textContent = offline
+        ? 'No signal. The photo is saved on your phone and will upload when you reopen this page.'
+        : `${(e && e.message) || 'upload failed'}. The photo is saved on your phone; add it again to retry.`;
       console.error('photo upload:', e);
     } finally {
-      btn.disabled = false;
+      btns.forEach(b => { b.disabled = false; });
     }
   }
 
@@ -698,10 +857,12 @@ const PhotoDay = (() => {
 
   function gateOK() {
     if (!state.active) return true;
+    if (_me && _me.role === 'operator') return true;  // backfill path; server agrees
     return state.photosCount >= state.stopsTotal && state.stopsTotal > 0;
   }
   function missingCount() {
     if (!state.active) return 0;
+    if (_me && _me.role === 'operator') return 0;
     return Math.max(0, state.stopsTotal - state.photosCount);
   }
   function describe() { return `${state.photosCount} / ${state.stopsTotal} box photos`; }

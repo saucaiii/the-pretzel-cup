@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="en" dir="ltr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0D5237">
+<title>Box Photos — Operator — Philly Pretzel Factory</title>
+<meta name="robots" content="noindex,nofollow">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Anton&family=Inter:wght@400;500;600;700;800&family=Caveat:wght@600;700&display=swap">
+<link rel="stylesheet" href="/brand.css">
+<link rel="stylesheet" href="/assets/ops-chrome.css">
+<style>
+.toolbar { display: flex; gap: 10px; margin-bottom: 18px; flex-wrap: wrap; align-items: center; }
+.toolbar input[type="date"] { background: var(--bg); border: 1px solid var(--line-2); border-radius: var(--radius-sm); padding: 8px 10px; color: var(--ink); font-size: 14px; }
+.toolbar .route-chip { font-family: var(--display); font-size: 12px; letter-spacing: 0.14em; text-transform: uppercase; padding: 6px 12px; border-radius: 999px; border: 1px solid var(--accent); color: var(--accent); }
+.toolbar a { color: var(--ink-2); font-size: 13px; }
+.grp { background: var(--bg-2); border: 1px solid var(--line); border-radius: var(--radius-md); padding: 16px 20px; margin-bottom: 14px; }
+.grp-head { display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; align-items: baseline; margin-bottom: 12px; }
+.grp-title { font-family: var(--display); font-size: 16px; color: var(--accent); letter-spacing: 0.02em; }
+.grp-meta { color: var(--ink-3); font-size: 13px; }
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); gap: 12px; }
+.ph { margin: 0; }
+.ph a { display: block; aspect-ratio: 1; border-radius: var(--radius-sm); overflow: hidden; border: 1px solid var(--line-2); background: var(--bg); }
+.ph img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.ph figcaption { font-size: 12px; color: var(--ink-2); margin-top: 6px; line-height: 1.35; }
+.ph figcaption b { color: var(--ink); }
+.empty { color: var(--ink-3); font-size: 14px; padding: 20px 0; }
+.err { color: #f47572; font-size: 14px; }
+</style>
+</head>
+<body>
+
+<div class="gate-wrap" id="boot" style="min-height:100dvh;display:grid;place-items:center;background:var(--ppf-green);color:var(--ink-3);font:400 11px var(--display);letter-spacing:0.2em;text-transform:uppercase;">
+  Loading&hellip;
+</div>
+
+<div id="app" hidden>
+  <div class="ops-banner">
+    PPF Operator &middot; Confidential
+    <span class="user-tag">Signed in as <span id="user-tag">&mdash;</span></span>
+  </div>
+
+  <div class="header-wrap">
+    <div class="diamond-strip" aria-hidden="true"></div>
+    <header class="header">
+      <a href="/ops" class="brand" translate="no" style="display:flex;align-items:center;gap:16px;color:inherit;text-decoration:none;" aria-label="Operator dashboard">
+        <img src="/ppf-logo.jpg" alt="" class="brand-logo">
+        <div class="brand-text">
+          <span class="top">Philly Pretzel Factory</span>
+          <span class="bot">Operator</span>
+        </div>
+      </a>
+      <div class="header-right">
+        <nav class="ops-site-nav" aria-label="Primary"></nav>
+        <a href="/" class="public-link" title="Open the public site">View site &rarr;</a>
+        <button class="logout-btn" id="logout-btn" type="button">Sign Out</button>
+      </div>
+    </header>
+  </div>
+
+  <section class="page">
+    <div class="page-eyebrow">Bi-weekly box day</div>
+    <h1 class="page-title">Box Photos</h1>
+    <p class="page-sub">One photo per box, uploaded by the driver from the route page. Links to photos expire after an hour; reload the page for fresh ones.</p>
+
+    <div class="toolbar">
+      <label>Day <input type="date" id="day"></label>
+      <span class="route-chip" id="route-chip" hidden></span>
+      <a href="#" id="all-routes" hidden>Show all routes</a>
+    </div>
+
+    <div id="out"></div>
+  </section>
+</div>
+
+<script>
+const $ = s => document.querySelector(s);
+const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const fmtDate = iso => iso ? new Date(iso + 'T12:00:00').toLocaleDateString('en-US', { weekday: 'long', month: 'short', day: 'numeric' }) : '';
+const fmtTime = ts => ts ? new Date(ts).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '';
+
+// Must match api/driver/submit.js.
+const ANCHOR = '2026-12-04', PERIOD = 14;
+function lastPhotoDay() {
+  const now = new Date();
+  const today = Date.UTC(now.getFullYear(), now.getMonth(), now.getDate());
+  const [y, m, d] = ANCHOR.split('-').map(Number);
+  const days = Math.floor((today - Date.UTC(y, m - 1, d)) / 86400000);
+  const back = days < 0 ? 0 : days - (days % PERIOD);
+  const t = new Date(Date.UTC(y, m - 1, d) + back * 86400000);
+  return t.toISOString().slice(0, 10);
+}
+
+const params = new URLSearchParams(location.search);
+let _route = params.get('route') || '';
+
+async function boot() {
+  const next = encodeURIComponent(location.pathname + location.search);
+  try {
+    const r = await fetch('/api/auth/me', { credentials: 'same-origin', cache: 'no-store' });
+    if (!r.ok) { location.replace('/signin?next=' + next); return; }
+    const me = await r.json();
+    if (me.role !== 'operator') { location.replace(me.role === 'baker' ? '/baker' : me.role === 'driver' ? '/driver' : '/signin'); return; }
+    document.getElementById('boot').style.display = 'none';
+    document.getElementById('app').hidden = false;
+    $('#user-tag').textContent = me.name;
+    initApp();
+  } catch (e) { location.replace('/signin?next=' + next); }
+}
+boot();
+
+function initApp() {
+  $('#logout-btn').onclick = async () => {
+    try { await fetch('/api/auth/me', { method: 'POST', credentials: 'same-origin' }); } catch (e) {}
+    location.replace('/signin');
+  };
+  const day = $('#day');
+  day.value = /^\d{4}-\d{2}-\d{2}$/.test(params.get('date') || '') ? params.get('date') : lastPhotoDay();
+  day.onchange = () => { syncUrl(); load(); };
+  $('#all-routes').onclick = (e) => { e.preventDefault(); _route = ''; syncUrl(); load(); };
+  load();
+}
+
+function syncUrl() {
+  const q = new URLSearchParams({ date: $('#day').value });
+  if (_route) q.set('route', _route);
+  history.replaceState(null, '', location.pathname + '?' + q);
+}
+
+async function load() {
+  const date = $('#day').value;
+  $('#route-chip').hidden = !_route;
+  $('#route-chip').textContent = _route ? 'Route ' + _route : '';
+  $('#all-routes').hidden = !_route;
+  const out = $('#out');
+  out.innerHTML = '<div class="empty">Loading&hellip;</div>';
+  try {
+    const q = new URLSearchParams({ action: 'photo-list', date });
+    if (_route) q.set('route', _route);
+    const r = await fetch('/api/driver/submit?' + q, { credentials: 'same-origin', cache: 'no-store' });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
+    if (!j.groups.length) {
+      out.innerHTML = `<div class="empty">No box photos for ${esc(fmtDate(date))}${_route ? ' on this route' : ''}.</div>`;
+      return;
+    }
+    out.innerHTML = j.groups.map(g => `
+      <div class="grp">
+        <div class="grp-head">
+          <span class="grp-title">${esc(g.route_label)} · ${esc(g.driver_name)}</span>
+          <span class="grp-meta">${g.photos.length} photo${g.photos.length === 1 ? '' : 's'} · ${g.submitted ? 'route submitted' : 'route not submitted yet'} · last upload ${esc(fmtTime(g.updated_at))}</span>
+        </div>
+        <div class="grid">
+          ${g.photos.map(p => `
+            <figure class="ph">
+              <a href="${esc(p.url)}" target="_blank" rel="noopener"><img src="${esc(p.url)}" alt="Box at ${esc(p.stop_name)}" loading="lazy"></a>
+              <figcaption><b>${esc(p.stop_order ? p.stop_order + '. ' : '')}${esc(p.stop_name)}</b>${p.town ? ' · ' + esc(p.town) : ''}</figcaption>
+            </figure>`).join('')}
+        </div>
+      </div>`).join('');
+  } catch (e) {
+    out.innerHTML = `<div class="err">Could not load photos: ${esc(e.message || e)}</div>`;
+  }
+}
+</script>
+  <script src="/assets/ops-nav.js" defer></script>
+</body>
+</html>

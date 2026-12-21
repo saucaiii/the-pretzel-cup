@@ -10,6 +10,7 @@
     { label: "Operations", children: [
       { label: "Announcements",    href: "/ops/updates"  },
       { label: "Time Off",         href: "/ops/time-off" },
+      { label: "Box Photos",       href: "/ops/photos"   },
       { label: "Delivery Stops",   href: "/ops/stops"    },
       { label: "Shifts",           href: "/ops/shifts"   },
       { label: "People",           href: "/ops/people"   },
