@@ -1,7 +1,7 @@
 # Working memory (short-term). Keep under 60 lines.
 Branch: agent/driver-photo-storage
 Task: driver-photo-storage (box photos never saved; gallery picker; keep photos on phone)
-Status: implemented and tested locally. Draft PR next. Nothing deployed or applied by the agent.
+Status: implemented, reviewed, review fixes applied, draft PR. Nothing deployed or applied by the agent.
 Started: 2026-12-21. Risk: MEDIUM (no high-risk paths; api/_lib/drive.js left in place, unused).
 Previous task (james-replaces-julianna) merged as PR #64.
 
@@ -27,7 +27,7 @@ Previous task (james-replaces-julianna) merged as PR #64.
 - ops/photos/index.html (new) + nav link in assets/ops-nav.js.
 
 ## Validation
-- .agent/photo-storage-check.mjs: 17/17 PASS (fake Supabase; upload, retake, inactive stop,
+- .agent/photo-storage-check.mjs: 20/20 PASS (fake Supabase; upload, retake, inactive stop,
   non photo day, gate, done ids, telegram once, operator backfill, photo-list auth).
 - Browser harness (mocked fetch, Date = 2026-12-18): offline pick keeps photo + message;
   reopen re-uploads both; 3/3 enables gate; mobile layout checked.
@@ -35,6 +35,18 @@ Previous task (james-replaces-julianna) merged as PR #64.
   in python3). Changed approach: generated the test image in the browser with canvas.
 - NOT verified: real Supabase Storage upload in production; iOS/Android share sheet and
   camera/gallery pickers on real phones.
+
+## Review (reviewer subagent, commit 1685686) -> fixed in follow-up commit
+- Verdict fail: (1) submit gate read row photos_count, which overlapping uploads can leave
+  stale -> gate now recounts stored files vs active stops and repairs the row (root cause:
+  reasoning error). (2) pending photos only re-sent on the photo day itself; drivers submit
+  Friday on Saturday -> photo date = today if photo day, else the sheet date if photo day;
+  re-sends use that date (reasoning error). (3) IndexedDB tx lacked onabort -> added.
+- Low items fixed: messages reflect whether the phone kept the photo; unsent photos kept 14d;
+  local photos keyed by driver; retry on 'online'; in-flight guard; fixed production host
+  for the Telegram link; JPEG only; bucket forced private; null signed URLs filtered.
+- Rechecked: 20/20 checks, npm 217/217, browser harness Friday-offline -> Saturday upload.
+- Code scanning alerts: not checked (GitHub MCP unavailable).
 
 ## Human next steps
 - Merge the PR, `npm run deploy`, then test one upload on a phone before 2027-01-01.

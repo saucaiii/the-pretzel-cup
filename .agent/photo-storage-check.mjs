@@ -94,7 +94,7 @@ const handler = require('../api/driver/submit.js');
 
 async function call({ method = 'GET', query = {}, body, who = DRIVER, role = 'driver' }) {
   const token = await auth.signSession({ sub: who, name: who === DRIVER ? 'Test Driver' : 'Test Operator', role });
-  const req = { method, query, body, headers: { cookie: `ppf_session=${token}`, host: 'the-pretzel-cup.vercel.app' } };
+  const req = { method, query, body, headers: { cookie: `ppf_session=${token}`, host: 'preview-abc.vercel.app' } };
   let status = 200, json = null;
   const res = { setHeader() {}, status(s) { status = s; return res; }, json(j) { json = j; return res; } };
   await handler(req, res);
@@ -146,6 +146,18 @@ ok(r.status === 200 && r.json.telegram_posted, 'driver submit passes, telegram p
 ok(tgSent.length === 1 && tgSent[0].includes('/ops/photos?date=2026-12-18&route=TST'), 'telegram text has ops link');
 r = await call({ method: 'POST', body: { forDate: FRI, routeKey: 'TST', entries } });
 ok(r.status === 200 && tgSent.length === 1, 're-submit does not post again');
+
+// 8b. stale row count (overlapping uploads): gate trusts storage, not the row
+const rowA = tables.route_photo_submissions.find(r => r.for_date === FRI);
+rowA.photos_count = 1;
+rowA.telegram_message_id = 42;
+r = await call({ method: 'POST', body: { forDate: FRI, routeKey: 'TST', entries } });
+ok(r.status === 200 && r.json.photos_count === 2 && rowA.photos_count === 2, 'stale row count (1) does not block; gate recounts to 2 and fixes the row');
+
+// 8c. non-JPEG refused; link uses the production host even from a preview
+r = await call({ method: 'POST', query: { action: 'photo' }, body: { forDate: FRI, routeKey: 'TST', stopId: 's1', file: jpeg, mimeType: 'image/png' } });
+ok(r.status === 415, 'non-JPEG refused');
+ok(rowA.drive_folder_link.startsWith('https://the-pretzel-cup.vercel.app/ops/photos'), 'link uses production host');
 
 // 9. operator backfill on 12-04 with no photos
 r = await call({ method: 'POST', body: { forDate: '2026-12-04', routeKey: 'TST', entries }, who: OPER, role: 'operator' });

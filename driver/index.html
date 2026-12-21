@@ -519,7 +519,7 @@ const PhotoDay = (() => {
      uploads, so closing the app or losing signal never loses it. On the next
      load, photos that did not upload are sent again automatically. */
   const LocalPhotos = (() => {
-    const DB = 'ppf-box-photos', STORE = 'photos', KEEP_DAYS = 3;
+    const DB = 'ppf-box-photos', STORE = 'photos', KEEP_DAYS = 3, KEEP_PENDING_DAYS = 14;
     let dbp = null;
     function open() {
       if (dbp) return dbp;
@@ -540,11 +540,13 @@ const PhotoDay = (() => {
         const out = fn(t.objectStore(STORE));
         t.oncomplete = () => resolve(out && 'result' in out ? out.result : undefined);
         t.onerror = () => reject(t.error);
+        t.onabort = () => reject(t.error || new Error('storage aborted'));
       });
     }
-    const key = (forDate, routeKey, stopId) => `${forDate}|${routeKey}|${stopId}`;
+    const me = () => (_me && _me.sub) || 'anon';
+    const key = (forDate, routeKey, stopId) => `${me()}|${forDate}|${routeKey}|${stopId}`;
     return {
-      key,
+      key, me,
       async put(rec) { try { await tx('readwrite', st => st.put(rec)); return true; } catch (e) { return false; } },
       async markUploaded(k) {
         try {
@@ -554,26 +556,27 @@ const PhotoDay = (() => {
             const st = t.objectStore(STORE);
             const g = st.get(k);
             g.onsuccess = () => { if (g.result) { g.result.uploaded = true; st.put(g.result); } };
-            t.oncomplete = resolve; t.onerror = () => reject(t.error);
+            t.oncomplete = resolve; t.onerror = () => reject(t.error); t.onabort = () => reject(t.error || new Error('storage aborted'));
           });
         } catch (e) {}
       },
       async listFor(forDate, routeKey) {
         try {
           const all = await tx('readonly', st => st.getAll());
-          return (all || []).filter(r => r.forDate === forDate && r.routeKey === routeKey);
+          return (all || []).filter(r => r.driver === me() && r.forDate === forDate && r.routeKey === routeKey);
         } catch (e) { return []; }
       },
       async prune() {
         try {
           const cutoff = Date.now() - KEEP_DAYS * 86400000;
+          const cutoffPending = Date.now() - KEEP_PENDING_DAYS * 86400000;
           const db = await open();
           await new Promise((resolve, reject) => {
             const t = db.transaction(STORE, 'readwrite');
             const st = t.objectStore(STORE);
             const c = st.openCursor();
-            c.onsuccess = () => { const cur = c.result; if (!cur) return; if ((cur.value.savedAt || 0) < cutoff) cur.delete(); cur.continue(); };
-            t.oncomplete = resolve; t.onerror = () => reject(t.error);
+            c.onsuccess = () => { const cur = c.result; if (!cur) return; const t0 = cur.value.savedAt || 0; if (cur.value.uploaded ? t0 < cutoff : t0 < cutoffPending) cur.delete(); cur.continue(); };
+            t.oncomplete = resolve; t.onerror = () => reject(t.error); t.onabort = () => reject(t.error || new Error('storage aborted'));
           });
         } catch (e) {}
       },
@@ -590,9 +593,15 @@ const PhotoDay = (() => {
   }
 
   async function onRouteLoaded() {
-    const forDate = todayIso();
+    // Photos belong to the photo day: today if today is one, otherwise the
+    // sheet being entered (drivers log Friday's route on Saturday), so a
+    // driver can still add Friday's photos from the gallery the next day.
+    const today = todayIso();
+    const sheetDate = _plan && _plan.for_date;
+    const forDate = isPhotoDay(today) ? today : (isPhotoDay(sheetDate) ? sheetDate : today);
     const routeKey = _plan && _plan.route && _plan.route.key;
     state.active = isPhotoDay(forDate);
+    state.isToday = forDate === today;
     state.forDate = forDate;
     state.routeKey = routeKey;
     state.stopsTotal = (_plan && _plan.stops || []).length;
@@ -622,6 +631,11 @@ const PhotoDay = (() => {
   }
 
   // Show photos kept on this phone and re-send any that never reached the server.
+  // Signal came back: send anything still waiting.
+  window.addEventListener('online', () => {
+    if (state.active && state.forDate && state.routeKey) restoreLocal(state.forDate, state.routeKey);
+  });
+
   async function restoreLocal(forDate, routeKey) {
     const recs = await LocalPhotos.listFor(forDate, routeKey);
     for (const rec of recs) {
@@ -649,7 +663,9 @@ const PhotoDay = (() => {
       <span>${complete ? '✓' : '📸'}</span>
       <span>${complete
         ? `<b>Box photos ready</b> — all ${total} boxes documented`
-        : `<b>Bi-weekly box day</b> — photograph every box before submitting`}</span>
+        : state.isToday
+          ? `<b>Bi-weekly box day</b> — photograph every box before submitting`
+          : `<b>${esc(fmtDayLong(state.forDate))} box photos</b> — add one per box (Gallery works) before submitting`}</span>
       <span class="count">${have} / ${total}</span>
     </div>`;
     const head = document.getElementById('route-head');
@@ -747,13 +763,17 @@ const PhotoDay = (() => {
       return;
     }
     const k = LocalPhotos.key(state.forDate, state.routeKey, stopId);
-    await LocalPhotos.put({ key: k, forDate: state.forDate, routeKey: state.routeKey, stopId, blob, fromCamera, uploaded: false, savedAt: Date.now() });
+    const kept = await LocalPhotos.put({ key: k, driver: LocalPhotos.me(), forDate: state.forDate, routeKey: state.routeKey, stopId, blob, fromCamera, uploaded: false, savedAt: Date.now() });
+    rowEl.dataset.kept = kept ? '1' : '';
     showThumb(rowEl, blob, true);
     if (fromCamera) showSaveButton(rowEl, blob, stopId);
     await uploadBlob(stopId, rowEl, blob, k);
   }
 
+  const inflight = new Set();
   async function uploadBlob(stopId, rowEl, blob, localKey) {
+    if (inflight.has(localKey)) return;
+    inflight.add(localKey);
     const btns = rowEl.querySelectorAll('.photo-btn');
     const errE = rowEl.querySelector('.photo-err');
     const lbl  = rowEl.querySelector('.photo-lbl');
@@ -793,11 +813,14 @@ const PhotoDay = (() => {
     } catch (e) {
       if (lbl) lbl.textContent = 'Box photo';
       const offline = !navigator.onLine || (e && e.name === 'TypeError');
+      const kept = rowEl.dataset.kept !== '';
       errE.textContent = offline
-        ? 'No signal. The photo is saved on your phone and will upload when you reopen this page.'
-        : `${(e && e.message) || 'upload failed'}. The photo is saved on your phone; add it again to retry.`;
+        ? (kept ? 'No signal. The photo is saved on this phone and will upload when signal is back.'
+                : 'No signal. Add the photo again when you have signal.')
+        : `${(e && e.message) || 'upload failed'}. ${kept ? 'The photo is saved on this phone; it will retry when you reopen this page.' : 'Add it again to retry.'}`;
       console.error('photo upload:', e);
     } finally {
+      inflight.delete(localKey);
       btns.forEach(b => { b.disabled = false; });
     }
   }
@@ -837,7 +860,7 @@ const PhotoDay = (() => {
   }
 
   function maybeShowReminder() {
-    if (!state.active) return;
+    if (!state.active || !state.isToday) return;
     const key = `ppf_photo_ack:${state.forDate}:${state.routeKey}`;
     try { if (localStorage.getItem(key) === '1') return; } catch (e) {}
     const dlg = document.getElementById('photo-dlg');

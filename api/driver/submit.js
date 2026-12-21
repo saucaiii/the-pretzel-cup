@@ -62,17 +62,22 @@ const parseBody = req => (typeof req.body === 'object' && req.body !== null)
 // ─── box-photo storage (Supabase Storage) ──────────────────────────
 const PHOTO_BUCKET = 'box-photos';
 const photoPrefix = (forDate, routeKey, driverId) => `${forDate}/${routeKey}/${driverId}`;
-const opsPhotosLink = (req, forDate, routeKey) => {
-  const host = (req.headers && (req.headers['x-forwarded-host'] || req.headers.host)) || 'the-pretzel-cup.vercel.app';
-  const proto = /^localhost|^127\./.test(host) ? 'http' : 'https';
-  return `${proto}://${host}/ops/photos?date=${encodeURIComponent(forDate)}&route=${encodeURIComponent(routeKey)}`;
-};
+// Always the production host: this link is posted to the group chat.
+const PUBLIC_ORIGIN = 'https://the-pretzel-cup.vercel.app';
+const opsPhotosLink = (forDate, routeKey) =>
+  `${PUBLIC_ORIGIN}/ops/photos?date=${encodeURIComponent(forDate)}&route=${encodeURIComponent(routeKey)}`;
 
 let _bucketReady = false;
 async function ensurePhotoBucket(sb) {
   if (_bucketReady) return;
   const { data, error } = await sb.storage.getBucket(PHOTO_BUCKET);
-  if (data && !error) { _bucketReady = true; return; }
+  if (data && !error) {
+    if (data.public) {
+      const { error: ue } = await sb.storage.updateBucket(PHOTO_BUCKET, { public: false });
+      if (ue) throw ue;
+    }
+    _bucketReady = true; return;
+  }
   const { error: ce } = await sb.storage.createBucket(PHOTO_BUCKET, {
     public: false,
     fileSizeLimit: 5 * 1024 * 1024,
@@ -224,8 +229,17 @@ async function handleRouteSubmit(req, res) {
         .select('id,photos_count,telegram_message_id,drive_folder_link,drive_folder_id')
         .eq('for_date', targetDate).eq('route_key', routeKey).eq('driver_id', sess.sub)
         .maybeSingle();
-      photoCount = photoRow ? photoRow.photos_count : 0;
       photoRowId = photoRow ? photoRow.id : null;
+      // Count what is stored right now, against today's active stops. The
+      // row's photos_count can lag when two uploads overlap.
+      photoCount = photoRow
+        ? (await storedStopIds(sb, targetDate, routeKey, sess.sub, activeStops.map(r => r.id))).length
+        : 0;
+      if (photoRow && photoRow.photos_count !== photoCount) {
+        await sb.from('route_photo_submissions')
+          .update({ photos_count: photoCount, updated_at: new Date().toISOString() })
+          .eq('id', photoRow.id);
+      }
       if (photoCount < stopsTotal) {
         return res.status(409).json({
           error: 'box photos required',
@@ -345,7 +359,11 @@ async function handlePhotoUpload(req, res) {
   const routeKey = typeof body.routeKey === 'string' ? body.routeKey : '';
   const forDate  = typeof body.forDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(body.forDate) ? body.forDate : null;
   const fileB64  = typeof body.file === 'string' ? body.file : '';
-  const mimeType = typeof body.mimeType === 'string' && /^image\//.test(body.mimeType) ? body.mimeType : 'image/jpeg';
+  // The page always sends a resized JPEG; files are stored as <stopId>.jpg.
+  const mimeType = 'image/jpeg';
+  if (typeof body.mimeType === 'string' && body.mimeType !== 'image/jpeg') {
+    return res.status(415).json({ error: 'photo must be a JPEG' });
+  }
 
   if (!routeKey || !forDate || !stopId || !fileB64) {
     return res.status(400).json({ error: 'routeKey, forDate, stopId, file required' });
@@ -393,7 +411,7 @@ async function handlePhotoUpload(req, res) {
     if (ase) throw ase;
     const activeIds = (activeStops || []).map(r => r.id);
     const doneIds = await storedStopIds(sb, forDate, routeKey, sess.sub, activeIds);
-    const link = opsPhotosLink(req, forDate, routeKey);
+    const link = opsPhotosLink(forDate, routeKey);
 
     const { data: photoRow, error: pe } = await sb.from('route_photo_submissions')
       .upsert({
@@ -506,7 +524,7 @@ async function handlePhotoList(req, res) {
         if (ue) throw ue;
         signed = urls || [];
       }
-      const photos = signed.map(u => {
+      const photos = signed.filter(u => u && u.signedUrl).map(u => {
         const stopId = String(u.path || '').split('/').pop().replace(/\.jpe?g$/i, '');
         const st = stopOf[stopId] || {};
         return { stop_id: stopId, stop_name: st.name || stopId, town: st.town || '', stop_order: st.stop_order || 0, url: u.signedUrl };
