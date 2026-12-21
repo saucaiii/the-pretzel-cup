@@ -1,7 +1,7 @@
 # Working memory (short-term). Keep under 60 lines.
 Branch: agent/driver-photo-storage
 Task: driver-photo-storage (box photos never saved; gallery picker; keep photos on phone)
-Status: implemented, reviewed, review fixes applied, draft PR. Nothing deployed or applied by the agent.
+Status: Drive copy implemented; reviewer pass pending; draft PR next. Nothing deployed or applied by the agent.
 Started: 2026-12-21. Risk: MEDIUM (no high-risk paths; api/_lib/drive.js left in place, unused).
 Previous task (james-replaces-julianna) merged as PR #64.
 
@@ -17,14 +17,14 @@ Previous task (james-replaces-julianna) merged as PR #64.
 - Earlier "fixes" (PR #60, #63) only changed the photo-day date; upload path never tested.
 
 ## Progress
-- api/driver/submit.js: photos -> private Supabase Storage bucket `box-photos`
-  (<forDate>/<routeKey>/<driverId>/<stopId>.jpg, upsert, bucket auto-created private).
-  Count from stored files. photo-status returns done_stop_ids. New photo-list (operator).
-  Operators skip the photo gate (backfill 12-04 / 12-18). Telegram link -> /ops/photos.
-- driver/index.html: Camera + Gallery buttons; photos kept in IndexedDB until uploaded and
-  re-sent on reopen; thumbnails; "Save to phone" (share sheet / download) for camera shots;
-  new dialog copy; operators not gated.
-- ops/photos/index.html (new) + nav link in assets/ops-nav.js.
+- 1685686/34a024e/1cebaa2: Supabase Storage upload, gallery picker, photos kept on the phone,
+  visit-day gate (NY time), operator backfill, /ops/photos. Details in commits.
+- Drive copy (plan rev 2, approved 14:49Z via approve-plan.sh, hash matches):
+  api/_lib/drive.js now OAuth (refresh token, drive.file); per-upload copy (7 s cap), catch-up
+  sync at submit (8 s), Telegram posts Drive link or warns + /ops/photos link; photo-list
+  shows Drive status; drive-sync (operator) + "Copy missing to Drive" button.
+  scripts/setup/google-drive-auth.mjs (human-run); docs/runbooks/google-drive-photos.md.
+  Unused now: env GOOGLE_DRIVE_PARENT_ID (can be deleted after deploy).
 
 ## Validation
 - Checks + harness: see Review and Saturday sections below. Harness image step failed once
@@ -52,6 +52,11 @@ Previous task (james-replaces-julianna) merged as PR #64.
 - Checks 22/22 (adds Saturday-not-gated and Friday-8:30pm-NY-still-gated); npm 217/217;
   harness: Friday offline pick -> Saturday no photo UI, submit enabled, photo uploaded.
 
+- Drive part: photo-storage-check 30/30 (fake Drive up/down/expired, sync at submit, ops
+  sync); drive.js vs stubbed googleapis 9/9 (scratch script); ops page harness checked.
+  NOT verified: real Google sign-in and a real Drive upload.
+
 ## Human next steps
+- Follow docs/runbooks/google-drive-photos.md steps 1-3 (Critical: secrets, human only).
 - Merge the PR, `npm run deploy`, then test one upload on a phone before 2027-01-01.
 - Operator: open /driver, pick 12/04 and 12/18 and submit those routes to backfill sales.

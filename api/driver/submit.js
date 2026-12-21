@@ -15,12 +15,15 @@
 //   photo-list (GET)        — operator only: signed URLs for a date + route,
 //                              used by /ops/photos.
 //
-// Photos used to go to Google Drive through a service account. That never
-// worked: the account was not on the folder, and service accounts cannot own
-// uploaded files in a personal Drive (no storage quota). Supabase Storage is
-// already in the stack and needs no extra setup. route_photo_submissions keeps
-// its old column names: drive_folder_id holds the storage prefix and
-// drive_folder_link holds the /ops/photos link.
+//   drive-sync (POST)       — operator only: copy photos missing from Drive.
+//
+// Photos are saved in Supabase Storage first (drivers never depend on
+// Google), then copied to Google Drive as the folder owner's account (see
+// api/_lib/drive.js). The old service-account Drive upload never worked: the
+// account was not on the folder, and service accounts cannot own uploaded
+// files in a personal Drive. route_photo_submissions.drive_folder_id/link
+// hold the Drive day folder once a copy succeeded; until then the id is ''
+// and the link is the /ops/photos page.
 //
 // Folded into a single serverless function to stay under Vercel Hobby's
 // 12-function cap. The existing route-submit behavior is byte-for-byte
@@ -116,6 +119,82 @@ async function storedStopIds(sb, forDate, routeKey, driverId, activeIds) {
     .filter(id => active.has(id));
 }
 
+// ─── Google Drive copy (best effort, never blocks a driver) ──────────
+const DRIVE_UPLOAD_BUDGET_MS = 7000;
+const DRIVE_SYNC_BUDGET_MS = 8000;
+const withDeadline = (p, ms) => Promise.race([
+  p, new Promise((_, rej) => setTimeout(() => rej(Object.assign(new Error('Google Drive did not answer in time'), { kind: 'timeout' })), ms)),
+]);
+
+async function driverNameOf(sb, driverId, fallback) {
+  const { data } = await sb.from('people').select('name').eq('id', driverId).maybeSingle();
+  return (data && data.name) || fallback || 'Unknown';
+}
+
+// Remember the Drive day folder on the submission row (Telegram + sheet link).
+async function saveDriveFolder(sb, { forDate, routeKey, driverId }, folder) {
+  if (!folder || !folder.id) return;
+  await sb.from('route_photo_submissions')
+    .update({ drive_folder_id: folder.id, drive_folder_link: folder.webViewLink || '' })
+    .eq('for_date', forDate).eq('route_key', routeKey).eq('driver_id', driverId);
+}
+
+// Copy one just-saved photo. Returns { ok, folder?, error? }.
+async function copyOneToDrive(sb, { forDate, routeKey, driverId, stop, buffer }) {
+  const drive = require('../_lib/drive');
+  if (!drive.isConfigured()) return { ok: false, error: { kind: 'not_configured' } };
+  try {
+    return await withDeadline((async () => {
+      const driverName = await driverNameOf(sb, driverId);
+      const folder = await drive.ensureDayFolder({ routeKey, forDate, driverName });
+      await drive.uploadPhoto({ folderId: folder.id, filename: drive.photoFileName(stop), buffer, mimeType: 'image/jpeg' });
+      return { ok: true, folder };
+    })(), DRIVE_UPLOAD_BUDGET_MS);
+  } catch (e) {
+    const c = e && e.kind === 'timeout' ? { kind: 'timeout', hint: e.message } : drive.classifyDriveError(e);
+    console.error('drive copy:', c.kind, c.hint);
+    return { ok: false, error: c };
+  }
+}
+
+// Copy every stored photo that is not in Drive yet, within a time budget.
+// create=false only reports (never creates folders or files).
+async function syncDrive(sb, { forDate, routeKey, driverId, budgetMs, create = true }) {
+  const drive = require('../_lib/drive');
+  if (!drive.isConfigured()) return { configured: false };
+  const started = Date.now();
+  try {
+    const { data: stops, error: se } = await sb.from('stops').select('id,name,stop_order,active').eq('route_key', routeKey);
+    if (se) throw se;
+    const byId = Object.fromEntries((stops || []).map(s => [s.id, s]));
+    const stored = await storedStopIds(sb, forDate, routeKey, driverId, (stops || []).filter(s => s.active).map(s => s.id));
+    const driverName = await driverNameOf(sb, driverId);
+    const folder = create
+      ? await drive.ensureDayFolder({ routeKey, forDate, driverName })
+      : await drive.findDayFolder({ routeKey, forDate, driverName });
+    if (!folder) return { configured: true, folder_link: null, copied: 0, total: stored.length, error: null };
+    const have = await drive.listFileNames(folder.id);
+    let copied = 0;
+    for (const id of stored) {
+      const fname = drive.photoFileName(byId[id]);
+      if (have.has(fname)) { copied++; continue; }
+      if (!create || Date.now() - started > budgetMs) continue;
+      const { data: blob, error: de } = await sb.storage.from(PHOTO_BUCKET)
+        .download(`${photoPrefix(forDate, routeKey, driverId)}/${id}.jpg`);
+      if (de) throw de;
+      const buffer = Buffer.from(await blob.arrayBuffer());
+      await drive.uploadPhoto({ folderId: folder.id, filename: fname, buffer, mimeType: 'image/jpeg' });
+      copied++;
+    }
+    if (create) await saveDriveFolder(sb, { forDate, routeKey, driverId }, folder);
+    return { configured: true, folder_link: folder.webViewLink || null, copied, total: stored.length, error: null };
+  } catch (e) {
+    const c = drive.classifyDriveError(e);
+    console.error('drive sync:', c.kind, c.hint);
+    return { configured: true, folder_link: null, copied: 0, total: null, error: c };
+  }
+}
+
 // ─── best-effort sheet writers ─────────────────────────────────────
 async function pushToSheet(args) {
   try {
@@ -152,6 +231,7 @@ module.exports = async function handler(req, res) {
   }
 
   if (action === 'photo') return handlePhotoUpload(req, res);
+  if (action === 'drive-sync') return handleDriveSync(req, res);
   return handleRouteSubmit(req, res);
 };
 
@@ -307,8 +387,15 @@ async function handleRouteSubmit(req, res) {
 
     // ─── Telegram post for box photos (exactly once per row) ────
     let telegram_posted = false, telegram_error = null;
+    let drive_sync = null;
     if (photoGate && photoRowId) {
       try {
+        const { data: before } = await sb.from('route_photo_submissions')
+          .select('telegram_message_id').eq('id', photoRowId).maybeSingle();
+        if (before && !before.telegram_message_id) {
+          // Catch up any photo whose Drive copy failed at upload time.
+          drive_sync = await syncDrive(sb, { forDate: photoDate, routeKey, driverId: sess.sub, budgetMs: DRIVE_SYNC_BUDGET_MS });
+        }
         const { data: fresh } = await sb.from('route_photo_submissions')
           .select('telegram_message_id,drive_folder_link').eq('id', photoRowId).maybeSingle();
         if (fresh && !fresh.telegram_message_id) {
@@ -316,7 +403,13 @@ async function handleRouteSubmit(req, res) {
           const routeLabel = (routeRow.data && routeRow.data.label) || routeKey;
           const d = new Date(photoDate + 'T12:00:00');
           const weekday = WEEKDAY[d.getDay()];
-          const text = `📸 Bi-weekly box photos · ${routeLabel} · ${sess.name}\n${weekday}, ${photoDate}\n${photoCount} box${photoCount === 1 ? '' : 'es'} documented.\n\n${fresh.drive_folder_link}`;
+          const opsLink = opsPhotosLink(photoDate, routeKey);
+          const driveLink = drive_sync && drive_sync.folder_link;
+          let text = `📸 Bi-weekly box photos · ${routeLabel} · ${sess.name}\n${weekday}, ${photoDate}\n${photoCount} box${photoCount === 1 ? '' : 'es'} documented.\n\n${driveLink || opsLink}`;
+          if (drive_sync && drive_sync.configured) {
+            const missing = drive_sync.error ? photoCount : Math.max(0, (drive_sync.total || 0) - (drive_sync.copied || 0));
+            if (missing > 0) text += `\n\n⚠️ ${missing} photo${missing === 1 ? '' : 's'} not in Google Drive yet${drive_sync.error ? ` (${drive_sync.error.hint})` : ''}. All photos: ${opsLink}`;
+          }
           const { tgCall } = require('../_lib/telegram');
           const chat_id = process.env.TELEGRAM_CHAT_ID;
           if (!chat_id) throw new Error('TELEGRAM_CHAT_ID not set');
@@ -332,7 +425,7 @@ async function handleRouteSubmit(req, res) {
             weekday, routeKey, routeLabel,
             driverName: sess.name,
             photosCount: photoCount,
-            folderLink: fresh.drive_folder_link,
+            folderLink: driveLink || opsLink,
             submittedAt: new Date().toISOString(),
           });
         } else {
@@ -358,6 +451,7 @@ async function handleRouteSubmit(req, res) {
       stops_total: stopsTotal,
       telegram_posted,
       telegram_error,
+      drive_sync,
     });
   } catch (err) {
     console.error('driver/submit error:', err && (err.stack || err.message || err));
@@ -429,15 +523,23 @@ async function handlePhotoUpload(req, res) {
     const doneIds = await storedStopIds(sb, forDate, routeKey, sess.sub, activeIds);
     const link = opsPhotosLink(forDate, routeKey);
 
-    const { data: photoRow, error: pe } = await sb.from('route_photo_submissions')
-      .upsert({
-        for_date: forDate, route_key: routeKey, driver_id: sess.sub,
-        drive_folder_id: prefix, drive_folder_link: link,
-        photos_count: doneIds.length,
-        updated_at: new Date().toISOString(),
-      }, { onConflict: 'for_date,route_key,driver_id' })
+    const { data: prior } = await sb.from('route_photo_submissions')
+      .select('id').eq('for_date', forDate).eq('route_key', routeKey).eq('driver_id', sess.sub).maybeSingle();
+    const rowFields = { photos_count: doneIds.length, updated_at: new Date().toISOString() };
+    if (!prior) Object.assign(rowFields, { drive_folder_id: '', drive_folder_link: link });
+    let { data: photoRow, error: pe } = await sb.from('route_photo_submissions')
+      .upsert({ for_date: forDate, route_key: routeKey, driver_id: sess.sub, ...rowFields },
+              { onConflict: 'for_date,route_key,driver_id' })
       .select('id,photos_count,drive_folder_link').single();
     if (pe) throw pe;
+
+    // Copy to Google Drive. The photo is already saved, so a Drive problem is
+    // reported but never fails the upload.
+    const driveCopy = await copyOneToDrive(sb, { forDate, routeKey, driverId: sess.sub, stop, buffer });
+    if (driveCopy.ok) {
+      await saveDriveFolder(sb, { forDate, routeKey, driverId: sess.sub }, driveCopy.folder);
+      photoRow = { ...photoRow, drive_folder_link: driveCopy.folder.webViewLink || photoRow.drive_folder_link };
+    }
 
     return res.status(200).json({
       ok: true,
@@ -446,6 +548,7 @@ async function handlePhotoUpload(req, res) {
       stops_total: activeIds.length,
       done_stop_ids: doneIds,
       folder_link: photoRow.drive_folder_link,
+      drive: driveCopy.ok ? { ok: true } : { ok: false, kind: driveCopy.error && driveCopy.error.kind },
     });
   } catch (err) {
     console.error('photo upload error:', err && (err.stack || err.message || err));
@@ -545,7 +648,9 @@ async function handlePhotoList(req, res) {
         const st = stopOf[stopId] || {};
         return { stop_id: stopId, stop_name: st.name || stopId, town: st.town || '', stop_order: st.stop_order || 0, url: u.signedUrl };
       }).sort((a, b) => a.stop_order - b.stop_order);
+      const drive = await syncDrive(sb, { forDate, routeKey: sub.route_key, driverId: sub.driver_id, create: false });
       groups.push({
+        drive,
         route_key: sub.route_key,
         route_label: labelOf[sub.route_key] || sub.route_key,
         driver_name: nameOf[sub.driver_id] || 'Unknown',
@@ -559,6 +664,35 @@ async function handlePhotoList(req, res) {
     return res.status(200).json({ ok: true, for_date: forDate, groups });
   } catch (err) {
     console.error('photo-list error:', err && (err.stack || err.message || err));
+    return res.status(500).json({ error: 'server error' });
+  }
+}
+
+// ─── drive sync (operators) ──────────────────────────────────────────
+async function handleDriveSync(req, res) {
+  const sess = await requireRole(req, res, ['operator']);
+  if (!sess) return;
+  const body = parseBody(req);
+  const forDate = typeof body.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(body.date) ? body.date : null;
+  const routeKey = typeof body.route === 'string' ? body.route : '';
+  if (!forDate) return res.status(400).json({ error: 'date required (YYYY-MM-DD)' });
+  try {
+    const sb = supabase();
+    let q = sb.from('route_photo_submissions').select('route_key,driver_id').eq('for_date', forDate);
+    if (routeKey) q = q.eq('route_key', routeKey);
+    const { data: subs, error } = await q;
+    if (error) throw error;
+    const started = Date.now();
+    const results = [];
+    for (const sub of subs || []) {
+      const left = DRIVE_SYNC_BUDGET_MS - (Date.now() - started);
+      if (left <= 0) { results.push({ route_key: sub.route_key, skipped: 'out of time; press again' }); continue; }
+      const r = await syncDrive(sb, { forDate, routeKey: sub.route_key, driverId: sub.driver_id, budgetMs: left });
+      results.push({ route_key: sub.route_key, ...r });
+    }
+    return res.status(200).json({ ok: true, for_date: forDate, results });
+  } catch (err) {
+    console.error('drive-sync error:', err && (err.stack || err.message || err));
     return res.status(500).json({ error: 'server error' });
   }
 }

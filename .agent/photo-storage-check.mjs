@@ -84,6 +84,10 @@ const fake = {
           const names = [...files.keys()].filter(p => p.startsWith(prefix + '/')).map(p => ({ name: p.slice(prefix.length + 1) }));
           return { data: names, error: null };
         },
+        async download(path) {
+          if (!files.has(path)) return { data: null, error: { message: 'Object not found' } };
+          return { data: new Blob([files.get(path)]), error: null };
+        },
         async createSignedUrls(paths) { return { data: paths.map(p => ({ path: p, signedUrl: 'https://signed.example.com/' + p })), error: null }; },
       };
     },
@@ -191,6 +195,67 @@ r = await call({ query: { action: 'photo-list', date: FRI, route: 'TST' }, who: 
 ok(r.status === 200 && r.json.groups.length === 1 && r.json.groups[0].photos.length === 2 && r.json.groups[0].photos[0].stop_name === 'Stop One', 'photo-list returns 2 signed photos in stop order');
 r = await call({ query: { action: 'photo-list', date: FRI } });
 ok(r.status === 403 || r.status === 401, 'photo-list refused for drivers');
+
+// ── Google Drive copy (fake Drive) ─────────────────────────────
+const drive = require('../api/_lib/drive.js');
+const dfolders = new Map();   // id -> { name, parent, link }
+const dfiles = new Map();     // folderId -> Set(names)
+let driveDown = false;
+const down = () => { if (driveDown) { const e = new Error('invalid_grant'); e.response = { status: 400, data: { error: 'invalid_grant' } }; throw e; } };
+const findF = (parent, name) => { for (const [id, f] of dfolders) if (f.parent === parent && f.name === name) return { id, webViewLink: f.link }; return null; };
+const mkF = (parent, name) => { const id = 'f' + (dfolders.size + 1); const link = 'https://drive.google.com/drive/folders/' + id; dfolders.set(id, { name, parent, link }); return { id, webViewLink: link }; };
+drive.isConfigured = () => true;
+drive.ensureDayFolder = async ({ routeKey, forDate, driverName }) => {
+  down();
+  const r = findF('ROOT', routeKey) || mkF('ROOT', routeKey);
+  const n = `${forDate.replace(/-/g, '')} - ${driverName}`;
+  return findF(r.id, n) || mkF(r.id, n);
+};
+drive.findDayFolder = async ({ routeKey, forDate, driverName }) => {
+  down();
+  const r = findF('ROOT', routeKey); if (!r) return null;
+  return findF(r.id, `${forDate.replace(/-/g, '')} - ${driverName}`);
+};
+drive.listFileNames = async (id) => { down(); return new Set(dfiles.get(id) || []); };
+drive.uploadPhoto = async ({ folderId, filename }) => { down(); if (!dfiles.has(folderId)) dfiles.set(folderId, new Set()); dfiles.get(folderId).add(filename); return { created: true }; };
+
+ok(drive.classifyDriveError(Object.assign(new Error('invalid_grant'), { response: { status: 400, data: { error: 'invalid_grant' } } })).kind === 'auth_expired', 'expired Google sign-in is named as such');
+
+const JAN1 = '2027-01-01', DEC31 = '2026-12-31';
+setClock('2027-01-01T20:00:00Z');   // Fri 3pm New York
+tgSent = [];
+
+// a. Drive up: upload copies the photo into <route>/<YYYYMMDD - driver>/<NN-stop>.jpg
+r = await call({ method: 'POST', query: { action: 'photo' }, body: { forDate: JAN1, routeKey: 'TST', stopId: 's1', file: jpeg } });
+const dayF = findF(findF('ROOT', 'TST').id, '20270101 - Test Driver');
+ok(r.status === 200 && r.json.drive.ok && dayF && dfiles.get(dayF.id).has('01-Stop One.jpg'), 'Drive up: photo copied to TST/20270101 - Test Driver/01-Stop One.jpg');
+
+// b. Drive down: the upload still succeeds and counts
+driveDown = true;
+r = await call({ method: 'POST', query: { action: 'photo' }, body: { forDate: JAN1, routeKey: 'TST', stopId: 's2', file: jpeg } });
+ok(r.status === 200 && r.json.photos_count === 2 && r.json.drive.ok === false && r.json.drive.kind === 'auth_expired', 'Drive down: upload still 200, counted, Drive error reported');
+
+// c. Drive back: submit catches up the missing copy and posts the Drive link, no warning
+driveDown = false;
+r = await call({ method: 'POST', body: { forDate: DEC31, routeKey: 'TST', entries } });
+ok(r.status === 200 && r.json.drive_sync.copied === 2 && r.json.drive_sync.total === 2, 'submit: missing Drive copy synced (2/2)');
+ok(tgSent.length === 1 && tgSent[0].includes(dayF.webViewLink) && !tgSent[0].includes('not in Google Drive'), 'Telegram posts the Drive folder link, no warning');
+
+// d. Drive down for a whole route: driver still submits; Telegram warns and links /ops/photos
+driveDown = true;
+for (const st of ['s1', 's2']) await call({ method: 'POST', query: { action: 'photo' }, body: { forDate: JAN1, routeKey: 'TST', stopId: st, file: jpeg }, who: DRIVER2 });
+r = await call({ method: 'POST', body: { forDate: DEC31, routeKey: 'TST', entries }, who: DRIVER2 });
+ok(r.status === 200 && tgSent.length === 2 && /2 photos not in Google Drive yet/.test(tgSent[1]) && tgSent[1].includes('/ops/photos?date=2027-01-01'), 'Drive down at submit: route submits, Telegram warns + links /ops/photos');
+
+// e. ops: photo-list shows Drive status; drive-sync copies the missing ones
+driveDown = false;
+r = await call({ query: { action: 'photo-list', date: JAN1, route: 'TST' }, who: OPER, role: 'operator' });
+const g1 = r.json.groups.find(g => g.driver_name === 'Test Driver'), g2 = r.json.groups.find(g => g.driver_name === 'Second Driver');
+ok(g1.drive.copied === 2 && g1.drive.total === 2 && g2.drive.copied === 0, 'photo-list: Drive status per driver (2/2 and 0 copied)');
+r = await call({ method: 'POST', query: { action: 'drive-sync' }, body: { date: JAN1, route: 'TST' }, who: OPER, role: 'operator' });
+ok(r.status === 200 && r.json.results.length === 2 && r.json.results.every(x => x.copied === x.total), 'drive-sync: every stored photo now in Drive');
+r = await call({ method: 'POST', query: { action: 'drive-sync' }, body: { date: JAN1 } });
+ok(r.status === 403 || r.status === 401, 'drive-sync refused for drivers');
 
 console.log(fails ? `\n${fails} FAILED` : '\nALL PASS');
 process.exit(fails ? 1 : 0);

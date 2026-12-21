@@ -27,6 +27,12 @@
 .ph figcaption { font-size: 12px; color: var(--ink-2); margin-top: 6px; line-height: 1.35; }
 .ph figcaption b { color: var(--ink); }
 .empty { color: var(--ink-3); font-size: 14px; padding: 20px 0; }
+.drive { font-size: 13px; color: var(--ink-2); margin: -4px 0 12px; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.drive.ok { color: #5fd58c; }
+.drive.warn { color: #f4c25f; }
+.drive a { color: inherit; }
+.sync-btn { font-family: var(--display); font-size: 11px; letter-spacing: 0.14em; text-transform: uppercase; padding: 7px 12px; border-radius: 999px; border: 1px solid var(--accent); color: var(--accent); background: transparent; cursor: pointer; }
+.sync-btn:disabled { opacity: 0.5; cursor: wait; }
 .err { color: #f47572; font-size: 14px; }
 </style>
 </head>
@@ -63,12 +69,14 @@
   <section class="page">
     <div class="page-eyebrow">Bi-weekly box day</div>
     <h1 class="page-title">Box Photos</h1>
-    <p class="page-sub">One photo per box, uploaded by the driver from the route page. Links to photos expire after an hour; reload the page for fresh ones.</p>
+    <p class="page-sub">One photo per box, uploaded by the driver from the route page and copied to Google Drive. Links to photos here expire after an hour; reload the page for fresh ones.</p>
 
     <div class="toolbar">
       <label>Day <input type="date" id="day"></label>
       <span class="route-chip" id="route-chip" hidden></span>
       <a href="#" id="all-routes" hidden>Show all routes</a>
+      <button type="button" class="sync-btn" id="sync-btn" hidden>Copy missing to Drive</button>
+      <span id="sync-msg" class="grp-meta"></span>
     </div>
 
     <div id="out"></div>
@@ -120,6 +128,7 @@ function initApp() {
   day.value = /^\d{4}-\d{2}-\d{2}$/.test(params.get('date') || '') ? params.get('date') : lastPhotoDay();
   day.onchange = () => { syncUrl(); load(); };
   $('#all-routes').onclick = (e) => { e.preventDefault(); _route = ''; syncUrl(); load(); };
+  $('#sync-btn').onclick = copyMissing;
   load();
 }
 
@@ -127,6 +136,40 @@ function syncUrl() {
   const q = new URLSearchParams({ date: $('#day').value });
   if (_route) q.set('route', _route);
   history.replaceState(null, '', location.pathname + '?' + q);
+}
+
+function driveLine(g) {
+  const d = g.drive || {};
+  if (!d.configured) return `<div class="drive">Google Drive copy is not set up yet.</div>`;
+  if (d.error) return `<div class="drive warn">Google Drive: ${esc(d.error.hint || d.error.kind)}</div>`;
+  const total = g.photos.length;
+  const link = d.folder_link ? ` · <a href="${esc(d.folder_link)}" target="_blank" rel="noopener">open Drive folder</a>` : '';
+  const cls = d.copied >= total ? 'ok' : 'warn';
+  return `<div class="drive ${cls}">Google Drive: ${d.copied} / ${total} copied${link}</div>`;
+}
+
+async function copyMissing() {
+  const btn = $('#sync-btn'), msg = $('#sync-msg');
+  btn.disabled = true; msg.textContent = 'Copying to Google Drive…';
+  try {
+    const body = { date: $('#day').value };
+    if (_route) body.route = _route;
+    const r = await fetch('/api/driver/submit?action=drive-sync', {
+      method: 'POST', credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
+    const errs = j.results.filter(x => x.error || x.skipped);
+    msg.textContent = errs.length
+      ? 'Some could not be copied: ' + errs.map(x => x.skipped || (x.error && x.error.hint)).join('; ')
+      : 'Done.';
+  } catch (e) {
+    msg.textContent = 'Could not copy: ' + (e.message || e);
+  } finally {
+    btn.disabled = false;
+    load();
+  }
 }
 
 async function load() {
@@ -142,6 +185,8 @@ async function load() {
     const r = await fetch('/api/driver/submit?' + q, { credentials: 'same-origin', cache: 'no-store' });
     const j = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
+    const missingAny = j.groups.some(g => g.drive && g.drive.configured && (g.drive.error || g.drive.copied < g.photos.length));
+    $('#sync-btn').hidden = !missingAny;
     if (!j.groups.length) {
       out.innerHTML = `<div class="empty">No box photos for ${esc(fmtDate(date))}${_route ? ' on this route' : ''}.</div>`;
       return;
@@ -152,6 +197,7 @@ async function load() {
           <span class="grp-title">${esc(g.route_label)} · ${esc(g.driver_name)}</span>
           <span class="grp-meta">${g.photos.length} photo${g.photos.length === 1 ? '' : 's'} · ${g.submitted ? 'route submitted' : 'route not submitted yet'} · last upload ${esc(fmtTime(g.updated_at))}</span>
         </div>
+        ${driveLine(g)}
         <div class="grid">
           ${g.photos.map(p => `
             <figure class="ph">

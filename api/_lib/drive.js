@@ -1,37 +1,41 @@
-// Google Drive writer for bi-weekly box photos.
+// Google Drive copy of the bi-weekly box photos.
 //
-// Reuses the service account JSON key stored in GOOGLE_SHEET_KEY_B64
-// (scope upgraded to include drive). Writes into the folder whose id
-// is GOOGLE_DRIVE_PARENT_ID. The service account must be invited to
-// that folder as Editor — a common setup foot-gun; the submit endpoint
-// soft-degrades with a clear error when it isn't.
+// The photos themselves are stored in Supabase Storage (see
+// api/driver/submit.js). This module copies them into Google Drive so the
+// team can browse them there. A Drive failure never blocks a driver.
 //
-// Layout under the parent folder:
-//   <parent>/<routeKey>/<YYYYMMDD> - <driverName>/<NN>-<stop>.jpg
+// It signs in AS the Google account that owns the photos folder, with an
+// OAuth refresh token (scope drive.file: the app can only see files and
+// folders it created itself). The old service-account approach could never
+// work: a service account has no storage quota in a personal Gmail Drive.
 //
-// Behavior is idempotent:
-//   - Folders are list-or-create by (name, parent).
-//   - Photo uploads are overwrite-by-name: re-uploading the same stop
-//     on the same day replaces the earlier file in place; the DB
-//     counter only increments on the create branch.
+// Env (production, set by a human; see docs/runbooks/google-drive-photos.md):
+//   GOOGLE_OAUTH_CLIENT_ID, GOOGLE_OAUTH_CLIENT_SECRET   OAuth "Desktop app" client
+//   GOOGLE_DRIVE_REFRESH_TOKEN                           from scripts/setup/google-drive-auth.mjs
+//   GOOGLE_DRIVE_PHOTOS_FOLDER_ID                        the app's "PPF Box Photos" folder
+//
+// Layout under that folder:
+//   <routeKey>/<YYYYMMDD> - <driverName>/<NN>-<stop>.jpg
+// Folders are list-or-create; photos are upload-or-replace by name.
 
 const { google } = require('googleapis');
 const { Readable } = require('stream');
 
-const PARENT_ID = process.env.GOOGLE_DRIVE_PARENT_ID;
+const REQ_TIMEOUT_MS = 8000;
+
+function isConfigured() {
+  return !!(process.env.GOOGLE_OAUTH_CLIENT_ID && process.env.GOOGLE_OAUTH_CLIENT_SECRET
+    && process.env.GOOGLE_DRIVE_REFRESH_TOKEN && process.env.GOOGLE_DRIVE_PHOTOS_FOLDER_ID);
+}
+function rootFolderId() { return process.env.GOOGLE_DRIVE_PHOTOS_FOLDER_ID; }
 
 let _drive = null;
-async function getDrive() {
+function getDrive() {
   if (_drive) return _drive;
-  const b64 = process.env.GOOGLE_SHEET_KEY_B64;
-  if (!b64) throw new Error('GOOGLE_SHEET_KEY_B64 not set');
-  if (!PARENT_ID) throw new Error('GOOGLE_DRIVE_PARENT_ID not set');
-  const creds = JSON.parse(Buffer.from(b64, 'base64').toString('utf8'));
-  const auth = new google.auth.GoogleAuth({
-    credentials: creds,
-    scopes: ['https://www.googleapis.com/auth/drive'],
-  });
-  _drive = google.drive({ version: 'v3', auth: await auth.getClient() });
+  if (!isConfigured()) throw Object.assign(new Error('Google Drive copy is not set up'), { kind: 'not_configured' });
+  const auth = new google.auth.OAuth2(process.env.GOOGLE_OAUTH_CLIENT_ID, process.env.GOOGLE_OAUTH_CLIENT_SECRET);
+  auth.setCredentials({ refresh_token: process.env.GOOGLE_DRIVE_REFRESH_TOKEN });
+  _drive = google.drive({ version: 'v3', auth });
   return _drive;
 }
 
@@ -41,93 +45,97 @@ function qesc(s) { return String(s).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
 // Strip characters that are awkward in Drive folder/file names.
 function sanitize(s) { return String(s).replace(/[\\/:*?"<>|]/g, ' ').replace(/\s+/g, ' ').trim(); }
 
-async function ensureFolder(parentId, name) {
-  const drive = await getDrive();
+const opts = { timeout: REQ_TIMEOUT_MS };
+
+async function findFolder(parentId, name) {
   const q = `'${qesc(parentId)}' in parents and name = '${qesc(name)}' `
           + `and mimeType = 'application/vnd.google-apps.folder' and trashed = false`;
-  const found = await drive.files.list({
-    q,
-    fields: 'files(id,name,webViewLink)',
-    pageSize: 1,
-    supportsAllDrives: true,
-    includeItemsFromAllDrives: true,
-  });
-  if (found.data.files && found.data.files.length) return found.data.files[0];
-  const made = await drive.files.create({
-    requestBody: {
-      name,
-      mimeType: 'application/vnd.google-apps.folder',
-      parents: [parentId],
-    },
+  const found = await getDrive().files.list({ q, fields: 'files(id,name,webViewLink)', pageSize: 1 }, opts);
+  return (found.data.files && found.data.files[0]) || null;
+}
+
+async function ensureFolder(parentId, name) {
+  const hit = await findFolder(parentId, name);
+  if (hit) return hit;
+  const made = await getDrive().files.create({
+    requestBody: { name, mimeType: 'application/vnd.google-apps.folder', parents: [parentId] },
     fields: 'id,name,webViewLink',
-    supportsAllDrives: true,
-  });
+  }, opts);
   return made.data;
 }
 
-// <parent>/<routeKey>/<YYYYMMDD> - <driverName>
-async function ensureRouteDriverFolder({ routeKey, forDate, driverName }) {
-  if (!PARENT_ID) throw new Error('GOOGLE_DRIVE_PARENT_ID not set');
-  const route = await ensureFolder(PARENT_ID, routeKey);
-  const dateSlug = String(forDate).replace(/-/g, '');
-  const folderName = `${dateSlug} - ${sanitize(driverName || 'Unknown')}`;
-  return await ensureFolder(route.id, folderName);
+function dayFolderName(forDate, driverName) {
+  return `${String(forDate).replace(/-/g, '')} - ${sanitize(driverName || 'Unknown')}`;
+}
+function photoFileName(stop) {
+  return `${String((stop && stop.stop_order) || 0).padStart(2, '0')}-${sanitize((stop && stop.name) || 'stop')}.jpg`;
 }
 
-// Upload-or-replace: if a file with `filename` already lives in `folderId`,
-// its contents are replaced (so the driver can re-take and overwrite). On
-// create the response carries `created: true` so the caller knows whether
-// to bump the photos_count in Supabase.
+// <root>/<routeKey>/<YYYYMMDD> - <driverName>, created when missing.
+async function ensureDayFolder({ routeKey, forDate, driverName }) {
+  const route = await ensureFolder(rootFolderId(), routeKey);
+  return await ensureFolder(route.id, dayFolderName(forDate, driverName));
+}
+
+// Same folder, but never creates anything (for status checks). null if absent.
+async function findDayFolder({ routeKey, forDate, driverName }) {
+  const route = await findFolder(rootFolderId(), routeKey);
+  if (!route) return null;
+  return await findFolder(route.id, dayFolderName(forDate, driverName));
+}
+
+async function listFileNames(folderId) {
+  const res = await getDrive().files.list({
+    q: `'${qesc(folderId)}' in parents and trashed = false`,
+    fields: 'files(name)', pageSize: 200,
+  }, opts);
+  return new Set((res.data.files || []).map(f => f.name));
+}
+
+// Upload-or-replace a file by name inside folderId.
 async function uploadPhoto({ folderId, filename, buffer, mimeType }) {
-  const drive = await getDrive();
-  const q = `'${qesc(folderId)}' in parents and name = '${qesc(filename)}' and trashed = false`;
+  const drive = getDrive();
   const existing = await drive.files.list({
-    q,
-    fields: 'files(id,name,webViewLink)',
-    pageSize: 1,
-    supportsAllDrives: true,
-    includeItemsFromAllDrives: true,
-  });
+    q: `'${qesc(folderId)}' in parents and name = '${qesc(filename)}' and trashed = false`,
+    fields: 'files(id)', pageSize: 1,
+  }, opts);
+  const media = { mimeType: mimeType || 'image/jpeg', body: Readable.from(buffer) };
   if (existing.data.files && existing.data.files.length) {
-    const prior = existing.data.files[0];
-    const upd = await drive.files.update({
-      fileId: prior.id,
-      media: { mimeType, body: Readable.from(buffer) },
-      fields: 'id,name,webViewLink',
-      supportsAllDrives: true,
-    });
+    const upd = await drive.files.update({ fileId: existing.data.files[0].id, media, fields: 'id,webViewLink' }, opts);
     return Object.assign({ created: false }, upd.data);
   }
   const made = await drive.files.create({
-    requestBody: { name: filename, parents: [folderId] },
-    media: { mimeType, body: Readable.from(buffer) },
-    fields: 'id,name,webViewLink',
-    supportsAllDrives: true,
-  });
+    requestBody: { name: filename, parents: [folderId] }, media, fields: 'id,webViewLink',
+  }, opts);
   return Object.assign({ created: true }, made.data);
 }
 
-// Translate common Drive errors so the UI can distinguish the "invite
-// the service account" case from a generic 500.
+// Turn a Drive/OAuth error into something an operator can act on.
 function classifyDriveError(err) {
+  if (err && err.kind === 'not_configured') return { kind: 'not_configured', hint: 'Google Drive copy is not set up yet (docs/runbooks/google-drive-photos.md)' };
+  const data = err && err.response && err.response.data;
   const code = err && (err.code || (err.response && err.response.status));
-  const msg  = (err && (err.message
-    || (err.response && err.response.data && err.response.data.error && err.response.data.error.message))) || '';
-  if (code === 403 || /insufficient permissions|does not have permission/i.test(msg)) {
-    return { kind: 'forbidden', hint: 'service account is not an Editor on GOOGLE_DRIVE_PARENT_ID' };
+  const msg = String((err && err.message) || (data && data.error && data.error.message) || '');
+  if (/invalid_grant|invalid_client|unauthorized_client/i.test(msg) || (data && /invalid_grant|invalid_client/i.test(String(data.error)))) {
+    return { kind: 'auth_expired', hint: 'Google sign-in expired or was revoked: re-run scripts/setup/google-drive-auth.mjs' };
   }
-  if (code === 404 || /notFound/i.test(msg)) {
-    return { kind: 'not_found', hint: 'GOOGLE_DRIVE_PARENT_ID may be wrong or not shared with the service account' };
+  if (code === 404 || /notFound|File not found/i.test(msg)) {
+    return { kind: 'not_found', hint: 'GOOGLE_DRIVE_PHOTOS_FOLDER_ID is missing, trashed, or was not made by the app' };
   }
-  return { kind: 'unknown', hint: String(msg).slice(0, 200) };
+  if (code === 403 && /quota|rate/i.test(msg)) return { kind: 'rate_limited', hint: 'Google Drive is rate limiting; try again shortly' };
+  if (code === 403) return { kind: 'forbidden', hint: msg.slice(0, 160) || 'Google Drive refused the upload' };
+  if (/timeout|ETIMEDOUT|ECONNRESET|aborted/i.test(msg)) return { kind: 'timeout', hint: 'Google Drive did not answer in time' };
+  return { kind: 'unknown', hint: msg.slice(0, 160) || 'unknown Drive error' };
 }
 
 module.exports = {
-  PARENT_ID,
-  getDrive,
-  ensureFolder,
-  ensureRouteDriverFolder,
+  isConfigured,
+  ensureDayFolder,
+  findDayFolder,
+  listFileNames,
   uploadPhoto,
+  photoFileName,
   classifyDriveError,
   sanitize,
+  __resetForTests() { _drive = null; },
 };
