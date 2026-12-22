@@ -1,7 +1,7 @@
 # Working memory (short-term). Keep under 60 lines.
-Branch: agent/driver-photo-storage
+Branch: claude/gallant-clarke-wwva8d (continues agent/driver-photo-storage)
 Task: driver-photo-storage (box photos never saved; gallery picker; keep photos on phone)
-Status: Drive copy implemented, reviewed (fail), all findings fixed; draft PR next. Nothing deployed or applied by the agent.
+Status: tested on a preview; see 2026-12-22 below. No PR, not live.
 Started: 2026-12-21. Risk: MEDIUM (no high-risk paths; api/_lib/drive.js left in place, unused).
 Previous task (james-replaces-julianna) merged as PR #64.
 
@@ -19,11 +19,6 @@ Previous task (james-replaces-julianna) merged as PR #64.
   shows Drive status; drive-sync (operator) + "Copy missing to Drive" button.
   scripts/setup/google-drive-auth.mjs (human-run); docs/runbooks/google-drive-photos.md.
   Unused now: env GOOGLE_DRIVE_PARENT_ID (can be deleted after deploy).
-
-## Validation
-- Checks + harness: see Review and Saturday sections below. Harness image step failed once
-  (no PIL; context/environment issue); switched to a canvas image in the browser.
-- NOT verified: real Supabase Storage upload in production; real-phone pickers/share sheet.
 
 ## Review 1 (1685686): fail -> fixed in 34a024e (stale gate count; offline photos not
   re-sent next day; IndexedDB onabort; low items). Code scanning not checked.
@@ -47,14 +42,15 @@ Previous task (james-replaces-julianna) merged as PR #64.
   the old code fails 5 of them. drive.js stub check 9/9; npm 217/217.
   NOT verified: real Google sign-in and a real Drive upload.
 
-## Smoke tests (plan rev 3, user: "We cannot afford another mess up")
-- tests/box-photos.test.mjs (45 checks, replaces .agent script) in npm test: 263/263 pass.
-- Live system check: ?action=photo-selftest + /ops/photos panel (storage round-trip, Drive
-  sign-in + upload, Telegram getMe; no messages). Rehearsal: /driver?rehearsal=1 (operators,
-  date 2099-01-09, Drive _rehearsal/, submit off) + rehearsal-clear. Harness-checked. Runbook:
-  box-photos-preflight.md. CI does NOT run npm test yet (ci.yml HIGH, waits for approval).
+## 2026-12-22 (branch claude/gallant-clarke-wwva8d, no PR until the user is satisfied)
+- Drive connected (4 Vercel settings, production + this branch's preview), original folder.
+- Preview system check: storage + Drive pass for real; Telegram not set on preview (expected).
+- Rehearsal on preview: 2 photos + 1 retake verified in storage, DB row and Drive.
+- Never block sales: 409 gate removed; report runs after sales are saved, 14 s cap, one post
+  (claimed first). Review found uncapped Telegram/sheet waits and double posts
+  (root cause: reasoning error); fixed. A page script typo was caught in a browser; parse test added.
+- NOT verified: real Telegram post, real photo-day submit.
 
 ## Human next steps
-- Follow docs/runbooks/google-drive-photos.md steps 1-3 (Critical: secrets, human only).
-- Merge the PR, `npm run deploy`, then test one upload on a phone before 2027-01-01.
-- Operator: open /driver, pick 12/04 and 12/18 and submit those routes to backfill sales.
+- Merge, `npm run deploy`, run the system check before 2027-01-01.
+- Operator: backfill sales for 12-04, 12-18 (all routes) and 12-17 (FBW, LYN).

@@ -1,4 +1,4 @@
-// Box photos: storage, visit-day gate, Drive copy, live system check and
+// Box photos: storage, never blocking sales, Drive copy, live system check and
 // rehearsal. api/driver/submit.js against an in-memory fake Supabase (it
 // enforces NOT NULL like Postgres) and a fake Google Drive (can fail or hang).
 // No network. The live system check is run for real from /ops/photos.
@@ -12,7 +12,7 @@ const require = createRequire(import.meta.url);
 process.env.APP_JWT_SECRET = 'test-secret-only-for-local-smoke-0123456789';
 process.env.TELEGRAM_CHAT_ID = '-1000';
 
-// Controllable clock: the photo gate uses today's date in New York.
+// Controllable clock: the photo check uses today's date in New York.
 const RealDate = Date;
 let NOW = RealDate.parse('2026-12-18T20:00:00Z');   // Fri 3pm New York
 globalThis.Date = class extends RealDate {
@@ -49,6 +49,7 @@ function qb(name) {
   const api = {
     select() { return api; },
     eq(k, v) { filters.push(r => r[k] === v); return api; },
+    is(k, v) { filters.push(r => (r[k] ?? null) === v); return api; },
     in(k, vs) { filters.push(r => vs.includes(r[k])); return api; },
     order() { return api; },
     gte() { return api; }, lte() { return api; },
@@ -169,10 +170,67 @@ ok(r.status === 409, 'inactive stop refused');
 r = await call({ method: 'POST', query: { action: 'photo' }, body: { forDate: '2026-12-19', routeKey: 'TST', stopId: 's1', file: jpeg } });
 ok(r.status === 400, 'non photo day refused');
 
-// 6. driver submit blocked at 1/2
+// 6. MISSING PHOTOS NEVER BLOCK SALES: submit at 1/2 saves the sales, and
+//    Telegram names the stop with no photo, once.
 const entries = [{ stopId: 's1', soldSingles: 1, soldDoubles: 0 }, { stopId: 's2', soldSingles: 0, soldDoubles: 1 }];
+const salesSaved = d => tables.returns.filter(x => x.for_date === d).length === 2;
 r = await call({ method: 'POST', body: { forDate: THU, routeKey: 'TST', entries } });
-ok(r.status === 409 && r.json.missing_count === 1, 'driver submit blocked with 1 missing');
+ok(r.status === 200 && salesSaved(THU) && JSON.stringify(r.json.missing_photos) === '["Stop Two"]', '1 photo missing: sales are saved');
+ok(tgSent.length === 1 && /1 of 2 boxes documented/.test(tgSent[0]) && /No photo for: Stop Two/.test(tgSent[0]), '1 photo missing: Telegram names the stop');
+await call({ method: 'POST', body: { forDate: THU, routeKey: 'TST', entries } });
+ok(tgSent.length === 1, '1 photo missing: re-submit does not post again');
+
+// 6b. no photos at all: still saved, posted once
+tables.returns = [];
+const DRIVER0 = '44444444-4444-4444-4444-444444444444';
+tables.people.push({ id: DRIVER0, name: 'No Photo Driver', active: true });
+for (let i = 0; i < 2; i++) r = await call({ method: 'POST', body: { forDate: THU, routeKey: 'TST', entries }, who: DRIVER0 });
+ok(r.status === 200 && salesSaved(THU) && tgSent.length === 2 && /0 of 2 boxes.*\n\n.*Stop One, Stop Two/.test(tgSent[1]), 'no photos: sales saved, Telegram lists every stop, once');
+
+// 6c. photo storage broken, hanging, or its table failing: sales still saved
+const realFrom = fake.storage.from, realQb = fake.from;
+for (const [what, breakIt] of [
+  ['storage error', () => { fake.storage.from = () => ({ list: async () => ({ data: null, error: { message: 'storage down' } }) }); }],
+  ['storage hang', () => { fake.storage.from = () => ({ list: () => new Promise(() => {}) }); }],
+  ['photo table error', () => { fake.from = n => { if (n === 'route_photo_submissions') throw new Error('table down'); return realQb(n); }; }],
+]) {
+  tables.returns = []; const before = tgSent.length;
+  tables.route_photo_submissions.forEach(x => { x.telegram_message_id = null; });
+  breakIt();
+  const t = RealDate.now();
+  r = await call({ method: 'POST', body: { forDate: THU, routeKey: 'TST', entries } });
+  ok(r.status === 200 && r.json.photo_error && salesSaved(THU) && RealDate.now() - t < 7500, `${what}: sales are saved anyway`);
+  if (what === 'storage error') ok(tgSent.length === before + 1 && /could not be checked/.test(tgSent.at(-1)), 'storage error: Telegram is told');
+  fake.storage.from = realFrom; fake.from = realQb;
+}
+// 6d. Telegram down: sales still saved
+tables.returns = [];
+const realTg = tg.tgCall; tg.tgCall = async () => { throw new Error('telegram down'); };
+tables.route_photo_submissions.forEach(x => { x.telegram_message_id = null; });
+r = await call({ method: 'POST', body: { forDate: THU, routeKey: 'TST', entries } });
+ok(r.status === 200 && r.json.telegram_error && salesSaved(THU), 'Telegram down: sales are saved anyway');
+ok(tables.route_photo_submissions[0].telegram_message_id === null, 'Telegram down: the next submit tries again');
+
+// 6e. Telegram or the photo log sheet hanging: the driver still gets an answer
+for (const what of ['Telegram', 'photo log sheet']) {
+  tables.returns = []; tables.route_photo_submissions.forEach(x => { x.telegram_message_id = null; });
+  tg.tgCall = what === 'Telegram' ? () => new Promise(() => {}) : realTg;
+  sheet.appendBoxPhotoRow = what === 'Telegram' ? async () => ({ ok: true }) : () => new Promise(() => {});
+  const t = RealDate.now();
+  r = await call({ method: 'POST', body: { forDate: THU, routeKey: 'TST', entries } });
+  ok(r.status === 200 && salesSaved(THU) && RealDate.now() - t < 15000, `${what} hangs: sales saved and the driver gets an answer`);
+}
+sheet.appendBoxPhotoRow = async () => ({ ok: true });
+// 6f. two submits at the same moment post once
+tables.route_photo_submissions.forEach(x => { x.telegram_message_id = null; });
+const n0 = tgSent.length;
+tg.tgCall = async (...a) => { await new Promise(z => setTimeout(z, 50)); return realTg(...a); };
+const both = await Promise.all([0, 1].map(() => call({ method: 'POST', body: { forDate: THU, routeKey: 'TST', entries } })));
+ok(both.every(x => x.status === 200) && tgSent.length === n0 + 1, 'two submits at once post to Telegram once');
+tg.tgCall = realTg;
+tables.route_photo_submissions = tables.route_photo_submissions.filter(x => x.driver_id !== DRIVER0);
+tables.route_photo_submissions.forEach(x => { x.telegram_message_id = null; });
+tgSent = [];
 
 // 7. status lists done stop ids
 r = await call({ query: { action: 'photo-status', forDate: FRI, routeKey: 'TST' } });
@@ -192,25 +250,26 @@ const rowA = tables.route_photo_submissions.find(r => r.for_date === FRI);
 rowA.photos_count = 1;
 rowA.telegram_message_id = 42;
 r = await call({ method: 'POST', body: { forDate: THU, routeKey: 'TST', entries } });
-ok(r.status === 200 && r.json.photos_count === 2 && rowA.photos_count === 2, 'stale row count (1) does not block; gate recounts to 2 and fixes the row');
+ok(r.status === 200 && r.json.photos_count === 2 && rowA.photos_count === 2, 'stale row count (1): recounted to 2 and the row is fixed');
 
 // 8c. non-JPEG refused; link uses the production host even from a preview
 r = await call({ method: 'POST', query: { action: 'photo' }, body: { forDate: FRI, routeKey: 'TST', stopId: 's1', file: jpeg, mimeType: 'image/png' } });
 ok(r.status === 415, 'non-JPEG refused');
 ok(rowA.drive_folder_link.startsWith('https://the-pretzel-cup.vercel.app/ops/photos'), 'link uses production host');
 
-// 8d. THE REPORTED BUG: Saturday submit of Friday's sheet is never gated,
+// 8d. THE REPORTED BUG: Saturday submit of Friday's sheet never asks for photos,
 //     even by a driver who uploaded no photos at all.
 setClock('2026-12-19T15:00:00Z');   // Sat 10am New York
 const DRIVER2 = '33333333-3333-3333-3333-333333333333';
 tables.people.push({ id: DRIVER2, name: 'Second Driver', active: true });
 r = await call({ method: 'POST', body: { forDate: FRI, routeKey: 'TST', entries }, who: DRIVER2 });
 ok(r.status === 200 && r.json.photo_day === false, 'Saturday: Friday sheet submits with no photos');
-// Late Friday night in New York (01:30 UTC Saturday) is still Friday: gated.
+// Late Friday night in New York (01:30 UTC Saturday) is still Friday.
 setClock('2026-12-19T01:30:00Z');
 r = await call({ method: 'POST', body: { forDate: THU, routeKey: 'TST', entries }, who: DRIVER2 });
-ok(r.status === 409, 'Friday 8:30pm New York is still the photo day (UTC already Saturday)');
+ok(r.status === 200 && r.json.photo_day === true, 'Friday 8:30pm New York is still the photo day (UTC already Saturday)');
 setClock('2026-12-18T20:00:00Z');
+tables.route_photo_submissions = tables.route_photo_submissions.filter(x => x.driver_id !== DRIVER2);
 
 // 9. operator backfill on 12-04 with no photos
 r = await call({ method: 'POST', body: { forDate: '2026-12-04', routeKey: 'TST', entries }, who: OPER, role: 'operator' });
@@ -344,4 +403,16 @@ ok(r.status === 200 && r.json.removed_photos === 1 && ![...files.keys()].some(k 
 
 test('box photos', async (t) => {
   for (const [cond, msg] of results) await t.test(msg, () => assert.ok(cond, msg));
+});
+
+// A typo in an inline script leaves the page stuck on "Loading…".
+test('photo page scripts parse', async () => {
+  const { readFileSync } = await import('node:fs');
+  const vm = await import('node:vm');
+  for (const f of ['driver/index.html', 'ops/photos/index.html']) {
+    const html = readFileSync(new URL('../' + f, import.meta.url), 'utf8');
+    const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)];
+    assert.ok(scripts.length, f + ' has an inline script');
+    for (const m of scripts) assert.doesNotThrow(() => new vm.Script(m[1]), f);
+  }
 });

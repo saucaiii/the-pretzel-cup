@@ -2,16 +2,16 @@
 //
 // Dispatch by ?action= :
 //   route (default, POST)   — existing JSON submit; when TODAY (New York) is a
-//                              photo day this also enforces that every active
-//                              stop has a photo taken today and
-//                              posts the /ops/photos link to Telegram once.
-//                              Operators skip the photo gate (backfill path).
+//                              photo day it also posts the box photos to
+//                              Telegram once, naming stops with no photo.
+//                              Photos NEVER block sales. Operators are not
+//                              asked for photos (backfill path).
 //   photo (POST)            — one box photo for one stop; JSON with base64
 //                              `file` (client resizes to ~1400px JPEG first).
 //                              Stores it in the private Supabase Storage bucket
 //                              `box-photos`, upserts route_photo_submissions.
 //   photo-status (GET)      — photos_count / stops_total / done_stop_ids / link
-//                              for (routeKey, forDate), so the UI can gate submit.
+//                              for (routeKey, forDate), so the UI can warn before submit.
 //   photo-list (GET)        — operator only: signed URLs for a date + route,
 //                              used by /ops/photos.
 //
@@ -35,7 +35,7 @@
 //
 // Folded into a single serverless function to stay under Vercel Hobby's
 // 12-function cap. The existing route-submit behavior is byte-for-byte
-// identical outside the new photo-day gate + Telegram tail.
+// identical outside the photo-day Telegram tail.
 
 const { supabase, requireRole } = require('../_lib/auth');
 
@@ -71,10 +71,10 @@ const parseBody = req => (typeof req.body === 'object' && req.body !== null)
   ? req.body
   : (() => { try { return JSON.parse(req.body || '{}'); } catch { return {}; } })();
 
-// The photo gate follows the driver's VISIT day (today in New York), not the
+// The photo check follows the driver's VISIT day (today in New York), not the
 // sheet's for_date. Drivers log yesterday's sales, so on a photo Friday they
 // submit Thursday's sheet with Friday's photos, and on Saturday they submit
-// Friday's sheet with no photo requirement. (Until 2026-12-21 the server
+// Friday's sheet and are not asked for photos. (Until 2026-12-21 the server
 // gated on the sheet date while the page used the visit day, which blocked
 // every Saturday submit with no way to add photos.)
 function nyToday() {
@@ -226,6 +226,109 @@ async function syncDriveInner(sb, { forDate, routeKey, driverId, budgetMs, creat
   }
 }
 
+// ─── photo report after a submit (best effort, never blocks sales) ───
+const PHOTO_REPORT_BUDGET_MS = 14000;  // the whole report
+const PHOTO_LIST_BUDGET_MS = 3000;
+const SUBMIT_DRIVE_BUDGET_MS = 3000;   // + 1.5 s, see syncDrive
+const TELEGRAM_BUDGET_MS = 4000;
+const TELEGRAM_CLAIMED = -1;           // being sent (or sent, id unknown)
+const errText = e => (e && e.kind === 'timeout' ? 'timed out' : (e && (e.message || String(e))) || 'failed');
+
+// The submission row, created when the driver has no photos yet, so that
+// Telegram still posts exactly once.
+async function photoRowFor(sb, { photoDate, routeKey, driverId }) {
+  const find = () => sb.from('route_photo_submissions').select('id,photos_count,telegram_message_id')
+    .eq('for_date', photoDate).eq('route_key', routeKey).eq('driver_id', driverId).maybeSingle();
+  let { data, error } = await find();
+  if (error) throw error;
+  if (data) return data;
+  const ins = await sb.from('route_photo_submissions').insert({
+    for_date: photoDate, route_key: routeKey, driver_id: driverId,
+    drive_folder_id: '', drive_folder_link: opsPhotosLink(photoDate, routeKey), photos_count: 0,
+  });
+  // A photo upload or a second submit may have created it a moment ago.
+  if (ins.error && ins.error.code !== '23505') throw ins.error;
+  ({ data, error } = await find());
+  if (error) throw error;
+  if (!data) throw new Error('photo row missing');
+  return data;
+}
+
+// Fills `out` as it goes, so a timeout still returns what is known.
+async function reportPhotos(sb, { photoDate, routeKey, sess }, out) {
+  const driverId = sess.sub;
+  const row = await photoRowFor(sb, { photoDate, routeKey, driverId });
+
+  // Compare what is stored right now with today's active stops.
+  try {
+    await withDeadline((async () => {
+      const { data: active, error } = await sb.from('stops').select('id,name,stop_order').eq('route_key', routeKey).eq('active', true);
+      if (error) throw error;
+      const done = new Set(await storedStopIds(sb, photoDate, routeKey, driverId, active.map(x => x.id)));
+      out.photos_count = done.size;
+      out.stops_total = active.length;
+      out.missing_photos = active.filter(x => !done.has(x.id))
+        .sort((a, b) => (a.stop_order || 0) - (b.stop_order || 0)).map(x => x.name);
+    })(), PHOTO_LIST_BUDGET_MS);
+    if (row.photos_count !== out.photos_count) {  // the row can lag when uploads overlap
+      await sb.from('route_photo_submissions').update({ photos_count: out.photos_count, updated_at: new Date().toISOString() }).eq('id', row.id);
+    }
+  } catch (e) {
+    out.photo_error = errText(e);
+    console.error('box photo check:', out.photo_error);
+  }
+  if (row.telegram_message_id) { out.telegram_posted = true; return; }
+
+  // Catch up any photo whose Drive copy failed at upload time.
+  if (out.photos_count) out.drive_sync = await syncDrive(sb, { forDate: photoDate, routeKey, driverId, budgetMs: SUBMIT_DRIVE_BUDGET_MS });
+
+  const routeRow = await sb.from('routes').select('label').eq('key', routeKey).maybeSingle();
+  const routeLabel = (routeRow.data && routeRow.data.label) || routeKey;
+  const weekday = WEEKDAY[new Date(photoDate + 'T12:00:00').getDay()];
+  const opsLink = opsPhotosLink(photoDate, routeKey);
+  const ds = out.drive_sync;
+  const driveLink = ds && ds.folder_link;
+  const n = out.photos_count, missing = out.missing_photos;
+  let text = `📸 Bi-weekly box photos · ${routeLabel} · ${sess.name}\n${weekday}, ${photoDate}\n`;
+  if (out.photo_error) text += `⚠️ Sales were submitted, but the box photos could not be checked. Look here:`;
+  else if (missing.length) text += `${n} of ${out.stops_total} boxes documented.\n\n⚠️ No photo for: ${missing.join(', ')}`;
+  else text += `${n} box${n === 1 ? '' : 'es'} documented.`;
+  text += `\n\n${driveLink || opsLink}`;
+  if (ds && ds.configured) {
+    const uncopied = ds.error ? n : Math.max(0, (ds.total || 0) - (ds.copied || 0));
+    if (uncopied > 0) text += `\n\n⚠️ ${uncopied} photo${uncopied === 1 ? '' : 's'} not in Google Drive yet${ds.error ? ` (${ds.error.hint})` : ''}. All photos: ${opsLink}`;
+  }
+
+  // Claim the post first, so two submits at once cannot both send it.
+  const mark = (id) => sb.from('route_photo_submissions').update({ telegram_message_id: id, updated_at: new Date().toISOString() }).eq('id', row.id);
+  try {
+    const chat_id = process.env.TELEGRAM_CHAT_ID;
+    if (!chat_id) throw new Error('TELEGRAM_CHAT_ID not set');
+    const claim = await mark(TELEGRAM_CLAIMED).is('telegram_message_id', null).select('id');
+    if (claim.error) throw claim.error;
+    if (!claim.data || !claim.data.length) { out.telegram_posted = true; return; }
+    const { tgCall } = require('../_lib/telegram');
+    try {
+      const sent = await withDeadline(tgCall('sendMessage', { chat_id, text }), TELEGRAM_BUDGET_MS);
+      out.telegram_posted = true;
+      await mark(sent.message_id);
+    } catch (e) {
+      // A definite failure is retried on the next submit. After a timeout the
+      // message may still arrive, so keep the claim rather than post twice.
+      if (e.kind !== 'timeout') await mark(null);
+      throw e;
+    }
+  } catch (e) {
+    out.telegram_error = errText(e);
+    console.error('tg box photos:', out.telegram_error);
+  }
+  // Companion sheet row (best effort).
+  await appendBoxPhotoSheetRow({
+    forDate: photoDate, weekday, routeKey, routeLabel, driverName: sess.name,
+    photosCount: n, folderLink: driveLink || opsLink, submittedAt: new Date().toISOString(),
+  });
+}
+
 // ─── best-effort sheet writers ─────────────────────────────────────
 async function pushToSheet(args) {
   try {
@@ -341,45 +444,6 @@ async function handleRouteSubmit(req, res) {
       });
     }
 
-    // ─── Photo-day gate (fail BEFORE touching returns) ───────────
-    // Driver must have uploaded one photo per active stop on the route
-    // via ?action=photo before this submit can land.
-    // Operators skip it: they backfill days a driver could not submit.
-    const photoDate = nyToday();
-    const photoGate = isPhotoDay(photoDate) && sess.role !== 'operator';
-    let photoRowId = null, photoCount = 0, stopsTotal = 0;
-    if (photoGate) {
-      const { data: activeStops, error: as } = await sb
-        .from('stops').select('id').eq('route_key', routeKey).eq('active', true);
-      if (as) throw as;
-      stopsTotal = activeStops.length;
-      const { data: photoRow } = await sb
-        .from('route_photo_submissions')
-        .select('id,photos_count,telegram_message_id,drive_folder_link,drive_folder_id')
-        .eq('for_date', photoDate).eq('route_key', routeKey).eq('driver_id', sess.sub)
-        .maybeSingle();
-      photoRowId = photoRow ? photoRow.id : null;
-      // Count what is stored right now, against today's active stops. The
-      // row's photos_count can lag when two uploads overlap.
-      photoCount = photoRow
-        ? (await storedStopIds(sb, photoDate, routeKey, sess.sub, activeStops.map(r => r.id))).length
-        : 0;
-      if (photoRow && photoRow.photos_count !== photoCount) {
-        await sb.from('route_photo_submissions')
-          .update({ photos_count: photoCount, updated_at: new Date().toISOString() })
-          .eq('id', photoRow.id);
-      }
-      if (photoCount < stopsTotal) {
-        return res.status(409).json({
-          error: 'box photos required',
-          hint: 'Bi-weekly Friday: photograph every box before submitting the route.',
-          photos_count: photoCount,
-          stops_total: stopsTotal,
-          missing_count: stopsTotal - photoCount,
-        });
-      }
-    }
-
     // ─── Upsert returns ─────────────────────────────────────────
     const { error: ue } = await sb.from('returns').upsert(rows, { onConflict: 'for_date,stop_id' });
     if (ue) { console.error('submit upsert:', ue); return res.status(500).json({ error: 'server error' }); }
@@ -418,55 +482,20 @@ async function handleRouteSubmit(req, res) {
       console.error('sheet push:', e);
     }
 
-    // ─── Telegram post for box photos (exactly once per row) ────
-    let telegram_posted = false, telegram_error = null;
-    let drive_sync = null;
-    if (photoGate && photoRowId) {
+    // ─── Box photos: report, never block ────────────────────────
+    // Sales are already saved above. Everything here is best effort under one
+    // hard cap: missing photos, or a photo system, Drive, Telegram or sheet
+    // that fails or hangs, must never fail or hold up the submit.
+    // Operators are backfilling, so they are not asked for photos.
+    const photoDate = nyToday();
+    const photoDay = isPhotoDay(photoDate) && sess.role !== 'operator';
+    const photos = { photos_count: 0, stops_total: 0, missing_photos: [], photo_error: null, telegram_posted: false, telegram_error: null, drive_sync: null };
+    if (photoDay) {
       try {
-        const { data: before } = await sb.from('route_photo_submissions')
-          .select('telegram_message_id').eq('id', photoRowId).maybeSingle();
-        if (before && !before.telegram_message_id) {
-          // Catch up any photo whose Drive copy failed at upload time.
-          drive_sync = await syncDrive(sb, { forDate: photoDate, routeKey, driverId: sess.sub, budgetMs: DRIVE_SYNC_BUDGET_MS });
-        }
-        const { data: fresh } = await sb.from('route_photo_submissions')
-          .select('telegram_message_id,drive_folder_link').eq('id', photoRowId).maybeSingle();
-        if (fresh && !fresh.telegram_message_id) {
-          const routeRow = await sb.from('routes').select('label').eq('key', routeKey).maybeSingle();
-          const routeLabel = (routeRow.data && routeRow.data.label) || routeKey;
-          const d = new Date(photoDate + 'T12:00:00');
-          const weekday = WEEKDAY[d.getDay()];
-          const opsLink = opsPhotosLink(photoDate, routeKey);
-          const driveLink = drive_sync && drive_sync.folder_link;
-          let text = `📸 Bi-weekly box photos · ${routeLabel} · ${sess.name}\n${weekday}, ${photoDate}\n${photoCount} box${photoCount === 1 ? '' : 'es'} documented.\n\n${driveLink || opsLink}`;
-          if (drive_sync && drive_sync.configured) {
-            const missing = drive_sync.error ? photoCount : Math.max(0, (drive_sync.total || 0) - (drive_sync.copied || 0));
-            if (missing > 0) text += `\n\n⚠️ ${missing} photo${missing === 1 ? '' : 's'} not in Google Drive yet${drive_sync.error ? ` (${drive_sync.error.hint})` : ''}. All photos: ${opsLink}`;
-          }
-          const { tgCall } = require('../_lib/telegram');
-          const chat_id = process.env.TELEGRAM_CHAT_ID;
-          if (!chat_id) throw new Error('TELEGRAM_CHAT_ID not set');
-          const tgRes = await tgCall('sendMessage', { chat_id, text });
-          await sb.from('route_photo_submissions')
-            .update({ telegram_message_id: tgRes.message_id, updated_at: new Date().toISOString() })
-            .eq('id', photoRowId);
-          telegram_posted = true;
-
-          // Companion sheet row (best-effort).
-          await appendBoxPhotoSheetRow({
-            forDate: photoDate,
-            weekday, routeKey, routeLabel,
-            driverName: sess.name,
-            photosCount: photoCount,
-            folderLink: driveLink || opsLink,
-            submittedAt: new Date().toISOString(),
-          });
-        } else {
-          telegram_posted = true;  // already sent; treat as success
-        }
+        await withDeadline(reportPhotos(sb, { photoDate, routeKey, sess }, photos), PHOTO_REPORT_BUDGET_MS);
       } catch (e) {
-        telegram_error = (e && (e.message || String(e))) || 'telegram failed';
-        console.error('tg box photos:', e);
+        photos.photo_error = photos.photo_error || errText(e);
+        console.error('box photo report:', errText(e));
       }
     }
 
@@ -479,12 +508,8 @@ async function handleRouteSubmit(req, res) {
       sheet_pushed,
       sheet_error,
       sheet_tabs,
-      photo_day: photoGate,
-      photos_count: photoCount,
-      stops_total: stopsTotal,
-      telegram_posted,
-      telegram_error,
-      drive_sync,
+      photo_day: photoDay,
+      ...photos,
     });
   } catch (err) {
     console.error('driver/submit error:', err && (err.stack || err.message || err));

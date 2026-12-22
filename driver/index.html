@@ -443,7 +443,7 @@ dialog.photo-dlg::backdrop { background: rgba(0,0,0,0.5); }
 
 <dialog class="photo-dlg" id="photo-dlg" aria-labelledby="photo-dlg-h">
   <h3 id="photo-dlg-h">📸 Bi-weekly box day</h3>
-  <p>It's a <b>photo Friday</b>. Before you can submit this route, you need one photo of every box on the route.</p>
+  <p>It's a <b>photo Friday</b>. Take one photo of every box on the route today. If a photo won't work, you can still submit your sales; the office will see which boxes are missing.</p>
   <ul>
     <li>On each stop tap <b>Camera</b> to take the photo, or <b>Gallery</b> to pick one you already took.</li>
     <li><b>Tip:</b> take the photos with your phone's own camera app, then add them with <b>Gallery</b>. That way every photo is also in your phone's photos.</li>
@@ -483,8 +483,8 @@ const money = cents => '$' + (cents / 100).toFixed(2);
 
 /* ─────────────────────────────────────────────────────────────
    PhotoDay — bi-weekly Friday box-photo flow.
-   Anchor + period MUST match api/driver/submit.js. Server is the
-   authoritative gate; this module drives the UI for it.
+   Anchor + period MUST match api/driver/submit.js. Photos are
+   asked for but never block sales; the server reports missing ones.
    ───────────────────────────────────────────────────────────── */
 const PhotoDay = (() => {
   const ANCHOR = '2026-12-04';
@@ -605,9 +605,9 @@ const PhotoDay = (() => {
   }
 
   async function onRouteLoaded() {
-    // Photos are required only on the visit day itself (today is a photo
-    // day). The server gates on the same rule, so a Saturday submit of
-    // Friday's sheet is never blocked.
+    // Photos are asked for only on the visit day itself (today is a photo
+    // day). The server uses the same rule. Missing photos are reported,
+    // never blocked on.
     const forDate = isRehearsal() ? REHEARSAL_DATE : todayIso();
     const routeKey = _plan && _plan.route && _plan.route.key;
     state.active = isPhotoDay(forDate);
@@ -616,6 +616,7 @@ const PhotoDay = (() => {
     state.stopsTotal = (_plan && _plan.stops || []).length;
     state.byStop = Object.create(null);
     state.photosCount = 0;
+    state.countKnown = false;
     state.folderLink = null;
     state.telegramPosted = false;
     LocalPhotos.prune();
@@ -629,6 +630,7 @@ const PhotoDay = (() => {
     const st = await fetchStatus(forDate, routeKey);
     if (st && st.ok) {
       state.photosCount = st.photos_count || 0;
+      state.countKnown = true;
       state.folderLink = st.folder_link || null;
       state.telegramPosted = !!st.telegram_posted;
       (st.done_stop_ids || []).forEach(id => { state.byStop[id] = { done: true }; });
@@ -674,7 +676,7 @@ const PhotoDay = (() => {
       <span>${complete ? '✓' : '📸'}</span>
       <span>${complete
         ? `<b>Box photos ready</b> — all ${total} boxes documented`
-        : `<b>Bi-weekly box day</b> — photograph every box before submitting`}${isRehearsal() ? ' · <b>REHEARSAL</b>: real uploads, nothing is submitted' : ''}</span>
+        : `<b>Bi-weekly box day</b> — photograph every box on this route`}${isRehearsal() ? ' · <b>REHEARSAL</b>: real uploads, nothing is submitted' : ''}</span>
       <span class="count">${have} / ${total}</span>
     </div>`;
     const head = document.getElementById('route-head');
@@ -828,6 +830,7 @@ const PhotoDay = (() => {
     try {
       const j = await sendPhoto(state.forDate, state.routeKey, stopId, blob);
       state.photosCount = j.photos_count;
+      state.countKnown = true;
       state.stopsTotal  = j.stops_total;
       state.folderLink  = j.folder_link || state.folderLink;
       state.byStop[stopId] = { done: true };
@@ -906,11 +909,6 @@ const PhotoDay = (() => {
     if (typeof dlg.showModal === 'function') dlg.showModal();
   }
 
-  function gateOK() {
-    if (!state.active) return true;
-    if (_me && _me.role === 'operator' && !isRehearsal()) return true;  // backfill path; server agrees
-    return state.photosCount >= state.stopsTotal && state.stopsTotal > 0;
-  }
   function missingCount() {
     if (!state.active) return 0;
     if (_me && _me.role === 'operator' && !isRehearsal()) return 0;
@@ -918,7 +916,7 @@ const PhotoDay = (() => {
   }
   function describe() { return `${state.photosCount} / ${state.stopsTotal} box photos`; }
 
-  return { onRouteLoaded, gateOK, missingCount, describe, isPhotoDay, isRehearsal, state: () => state };
+  return { onRouteLoaded, missingCount, countKnown: () => state.countKnown, describe, isPhotoDay, isRehearsal, state: () => state };
 })();
 
 async function boot() {
@@ -1308,13 +1306,12 @@ function collectEntries() {
 function setSubmitEnabled() {
   const btn = $('#submit-btn');
   const hasEntries = collectEntries().length > 0;
-  const photoBlocked = !PhotoDay.gateOK();
-  btn.disabled = !hasEntries || photoBlocked;
-  if (photoBlocked) {
-    const missing = PhotoDay.missingCount();
-    btn.title = `${missing} box photo${missing === 1 ? '' : 's'} still needed — tap Add photo on each stop.`;
-  } else {
-    btn.removeAttribute('title');
+  // Photos never block sales: submitRoute() warns when some are missing.
+  btn.disabled = !hasEntries;
+  if (btn.dataset.warned) {
+    delete btn.dataset.warned;
+    btn.textContent = btn.dataset.mode === 'update' ? 'Update route' : 'Submit route';
+    setStatus('');
   }
   if (btn.classList.contains('sent')) {
     btn.classList.remove('sent');
@@ -1330,8 +1327,19 @@ function setStatus(msg, kind) {
 }
 
 async function submitRoute() {
+  // Missing photos: warn on the first tap, submit on the second.
+  const missingPhotos = PhotoDay.missingCount();
+  const submitBtn = $('#submit-btn');
+  if (missingPhotos && collectEntries().length && !submitBtn.dataset.warned) {
+    submitBtn.dataset.warned = '1';
+    submitBtn.textContent = 'Submit without photos';
+    setStatus(PhotoDay.countKnown()
+      ? `${missingPhotos} box photo${missingPhotos === 1 ? ' is' : 's are'} still missing. Add ${missingPhotos === 1 ? 'it' : 'them'}, or tap again to submit your sales now.`
+      : 'Some box photos may be missing. Tap again to submit your sales now.', 'fail');
+    return;
+  }
   if (PhotoDay.isRehearsal()) {
-    setStatus('Rehearsal: nothing was submitted. With every photo in, a driver could submit now.', 'ok');
+    setStatus('Rehearsal: nothing was submitted. For a driver, the sales would go through now.', 'ok');
     return;
   }
   const entries = collectEntries();
@@ -1348,14 +1356,6 @@ async function submitRoute() {
     });
     const j = await r.json().catch(() => ({}));
     if (!r.ok) {
-      // Photo-day gate: server refuses the route save until every box has
-      // a photo. Surface the exact count rather than a generic 409.
-      if (r.status === 409 && j && j.error === 'box photos required') {
-        const missing = j.missing_count || 0;
-        setStatus(`Need ${missing} more box photo${missing === 1 ? '' : 's'} before you can submit.`, 'fail');
-        btn.disabled = true;
-        return;
-      }
       throw new Error(j.error || r.status);
     }
     // Clear the local draft — the authoritative copy now lives in Supabase +

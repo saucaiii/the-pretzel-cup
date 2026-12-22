@@ -29,8 +29,8 @@ Photo Fridays: 2027-01-01, 2027-01-15, then every 14 days. Run the system check 
 
 A ✗ line shows the reason and the fix. Do not wait for Friday: fix it, then run the check again.
 If you cannot fix a Drive line in time, Friday still works for drivers (photos are saved and
-copied to Drive later with **Copy missing to Drive**). A ✗ on photo storage blocks Friday: fix it
-first, or switch the photo requirement off by reverting the deploy.
+copied to Drive later with **Copy missing to Drive**). A ✗ on photo storage means Friday's photos will not save (sales still go through): fix it
+first. Do not revert the deploy: older versions block drivers from submitting sales.
 
 ## 3. Phone rehearsal (10 minutes, two phones: one iPhone, one Android if you have it)
 
