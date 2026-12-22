@@ -846,7 +846,7 @@ async function handlePhotoSelftest(req, res) {
       const names = await drive.listFileNames(checkFolder.id);
       if (!names.has('check.jpg')) throw new Error('uploaded file not listed');
     } catch (e) { const c = e.hint ? e : drive.classifyDriveError(e); throw Object.assign(new Error(c.hint || c.message), { hint: c.hint || c.message }); }
-    return 'copied to PPF Box Photos/_system-check';
+    return 'copied to the photos folder, in _system-check';
   }, 'See docs/runbooks/google-drive-photos.md, "When the Drive copy stops".');
 
   await step('telegram', 'Telegram bot reachable (no message sent)', [], async () => {
