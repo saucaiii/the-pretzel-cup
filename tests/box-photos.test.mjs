@@ -411,8 +411,8 @@ test('photo page scripts parse', async () => {
   const vm = await import('node:vm');
   for (const f of ['driver/index.html', 'ops/photos/index.html']) {
     const html = readFileSync(new URL('../' + f, import.meta.url), 'utf8');
-    const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)];
+    const scripts = html.split('<script>').slice(1).map(x => x.split('</script>')[0]);
     assert.ok(scripts.length, f + ' has an inline script');
-    for (const m of scripts) assert.doesNotThrow(() => new vm.Script(m[1]), f);
+    for (const code of scripts) assert.doesNotThrow(() => new vm.Script(code), f);
   }
 });
